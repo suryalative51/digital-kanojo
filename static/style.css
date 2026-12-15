@@ -1,0 +1,626 @@
+/* ---------------------------------------------------------------------------
+   1. RESET & FRUTIGER AERO COLOR TOKENS
+   --------------------------------------------------------------------------- */
+:root {
+  --sky-deep: #0284c7;
+  --sky-bright: #38bdf8;
+  --aqua-glow: #7dd3fc;
+  --meadow-green: #22c55e;
+  --lime-fresh: #84cc16;
+  --sun-yellow: #facc15;
+  --sun-soft: #fef08a;
+  --ink-dark: #0c2d48;
+  --ink-muted: #335c7d;
+  --glass-surface: rgba(255, 255, 255, 0.58);
+  --glass-border: rgba(255, 255, 255, 0.88);
+}
+
+* {
+  box-sizing: border-box;
+  margin: 0;
+  padding: 0;
+  font-family: "Segoe UI", "Trebuchet MS", system-ui, -apple-system, sans-serif;
+}
+
+body {
+  height: 100vh;
+  height: 100dvh;
+  overflow: hidden;
+  color: var(--ink-dark);
+  background: linear-gradient(
+    145deg,
+    #bae6fd 0%,
+    #67e8f9 32%,
+    #a7f3d0 68%,
+    #fef08a 100%
+  );
+}
+
+.hidden {
+  display: none !important;
+}
+
+/* ---------------------------------------------------------------------------
+   2. AMBIENT BOKEH & GLOSSY AURORA BACKDROP
+   --------------------------------------------------------------------------- */
+.aero-backdrop {
+  position: fixed;
+  inset: 0;
+  pointer-events: none;
+  z-index: 0;
+  overflow: hidden;
+}
+
+.orb {
+  position: absolute;
+  border-radius: 50%;
+  filter: blur(8px);
+  opacity: 0.75;
+}
+
+.orb-blue {
+  width: 440px;
+  height: 440px;
+  top: -110px;
+  left: -90px;
+  background: radial-gradient(
+    circle at 35% 35%,
+    rgba(255, 255, 255, 0.9),
+    rgba(14, 165, 233, 0.45) 60%,
+    transparent 75%
+  );
+}
+
+.orb-green {
+  width: 480px;
+  height: 480px;
+  bottom: -140px;
+  right: -100px;
+  background: radial-gradient(
+    circle at 40% 40%,
+    rgba(255, 255, 255, 0.85),
+    rgba(74, 222, 128, 0.45) 60%,
+    transparent 75%
+  );
+}
+
+.orb-yellow {
+  width: 300px;
+  height: 300px;
+  top: 18%;
+  right: 32%;
+  background: radial-gradient(
+    circle at 35% 35%,
+    rgba(255, 255, 255, 0.95),
+    rgba(250, 204, 21, 0.45) 60%,
+    transparent 75%
+  );
+}
+
+.gloss-wave {
+  position: absolute;
+  width: 150%;
+  height: 45%;
+  bottom: -18%;
+  left: -25%;
+  border-radius: 50%;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.55) 0%,
+    rgba(132, 204, 22, 0.25) 100%
+  );
+  border-top: 2px solid rgba(255, 255, 255, 0.8);
+}
+
+/* ---------------------------------------------------------------------------
+   3. SPLIT-SCREEN WORKSPACE LAYOUT (LEFT CHAT | RIGHT LIVE2D STAGE)
+   --------------------------------------------------------------------------- */
+.workspace {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  padding: 18px;
+  display: flex;
+  gap: 18px;
+}
+
+/* Left Chat Pane */
+.chat-pane {
+  width: 440px;
+  min-width: 360px;
+  max-width: 46vw;
+  height: 100%;
+  display: flex;
+  flex-direction: column;
+  background: var(--glass-surface);
+  backdrop-filter: blur(18px) saturate(140%);
+  -webkit-backdrop-filter: blur(18px) saturate(140%);
+  border: 1.5px solid var(--glass-border);
+  border-radius: 26px;
+  box-shadow: 0 20px 50px rgba(3, 105, 161, 0.2),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.95);
+  overflow: hidden;
+}
+
+/* Right Live2D Stage Pane */
+.live2d-stage {
+  position: relative;
+  flex: 1;
+  height: 100%;
+  border-radius: 26px;
+  background: rgba(255, 255, 255, 0.28);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+  border: 1.5px solid rgba(255, 255, 255, 0.82);
+  box-shadow: 0 20px 50px rgba(3, 105, 161, 0.14),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.9);
+  overflow: hidden;
+}
+
+.stage-bg-layer {
+  position: absolute;
+  inset: 0;
+  background-size: cover;
+  background-position: center;
+  background-repeat: no-repeat;
+  z-index: 0;
+  pointer-events: none;
+}
+
+#live2d-canvas {
+  position: relative;
+  z-index: 1;
+  width: 100%;
+  height: 100%;
+  display: block;
+  cursor: grab;
+}
+
+#live2d-canvas:active {
+  cursor: grabbing;
+}
+
+/* Floating Stage Control Bar */
+.stage-toolbar {
+  position: absolute;
+  top: 14px;
+  right: 14px;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 8px;
+}
+
+.slider-pill,
+.stage-mini-btn,
+.aero-select {
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: var(--ink-dark);
+  padding: 6px 12px;
+  border-radius: 999px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.88) 0%,
+    rgba(224, 242, 254, 0.72) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  box-shadow: 0 4px 12px rgba(2, 132, 199, 0.14);
+}
+
+.slider-pill {
+  display: flex;
+  align-items: center;
+  gap: 6px;
+}
+
+.slider-pill input[type="range"] {
+  width: 72px;
+  accent-color: #0284c7;
+  cursor: pointer;
+}
+
+.stage-mini-btn {
+  cursor: pointer;
+  transition: transform 0.12s ease, filter 0.15s ease;
+}
+
+.stage-mini-btn:hover {
+  filter: brightness(1.05);
+  transform: translateY(-1px);
+}
+
+.stage-overlay-msg {
+  position: absolute;
+  top: 50%;
+  left: 50%;
+  transform: translate(-50%, -50%);
+  z-index: 2;
+  max-width: 340px;
+  text-align: center;
+  padding: 16px 22px;
+  border-radius: 20px;
+  font-size: 0.92rem;
+  line-height: 1.5;
+  color: var(--ink-dark);
+  background: rgba(255, 255, 255, 0.85);
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 10px 28px rgba(2, 132, 199, 0.18);
+}
+
+/* ---------------------------------------------------------------------------
+   4. GLOSSY AERO TITLE BAR
+   --------------------------------------------------------------------------- */
+.aero-header {
+  padding: 15px 20px;
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.84) 0%,
+    rgba(224, 242, 254, 0.6) 50%,
+    rgba(186, 230, 253, 0.68) 100%
+  );
+  border-bottom: 1px solid rgba(255, 255, 255, 0.85);
+}
+
+.header-left {
+  display: flex;
+  align-items: center;
+  gap: 12px;
+}
+
+.status-orb {
+  width: 14px;
+  height: 14px;
+  border-radius: 50%;
+  background: radial-gradient(
+    circle at 35% 30%,
+    #fef08a 0%,
+    #4ade80 45%,
+    #15803d 100%
+  );
+  box-shadow: 0 0 10px rgba(74, 222, 128, 0.8),
+    inset 0 1px 2px rgba(255, 255, 255, 0.95);
+}
+
+.status-orb.busy {
+  background: radial-gradient(
+    circle at 35% 30%,
+    #ffffff 0%,
+    #facc15 50%,
+    #ca8a04 100%
+  );
+  box-shadow: 0 0 12px rgba(250, 204, 21, 0.95);
+}
+
+.title-group {
+  display: flex;
+  align-items: baseline;
+  gap: 10px;
+}
+
+.title-group h1 {
+  font-size: 1.2rem;
+  font-weight: 700;
+  color: var(--ink-dark);
+  text-shadow: 0 1px 0 rgba(255, 255, 255, 0.9);
+}
+
+.status-text {
+  font-size: 0.84rem;
+  font-weight: 600;
+  color: #0369a1;
+}
+
+.glass-pill {
+  font-size: 0.78rem;
+  font-weight: 600;
+  color: var(--ink-muted);
+  padding: 5px 12px;
+  border-radius: 999px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.85) 0%,
+    rgba(240, 253, 244, 0.65) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.95);
+}
+
+/* ---------------------------------------------------------------------------
+   5. CHAT STREAM & GEL BUBBLES
+   --------------------------------------------------------------------------- */
+.chat-box {
+  flex: 1;
+  padding: 18px 20px;
+  overflow-y: auto;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+  scrollbar-width: thin;
+  scrollbar-color: rgba(2, 132, 199, 0.35) transparent;
+}
+
+.chat-box::-webkit-scrollbar {
+  width: 6px;
+}
+
+.chat-box::-webkit-scrollbar-thumb {
+  background: rgba(2, 132, 199, 0.35);
+  border-radius: 999px;
+}
+
+.message {
+  max-width: 84%;
+  padding: 11px 16px;
+  border-radius: 20px;
+  line-height: 1.46;
+  font-size: 0.94rem;
+  word-wrap: break-word;
+  animation: bubble-pop 0.22s cubic-bezier(0.22, 1, 0.36, 1);
+}
+
+@keyframes bubble-pop {
+  from {
+    opacity: 0;
+    transform: translateY(6px) scale(0.98);
+  }
+  to {
+    opacity: 1;
+    transform: translateY(0) scale(1);
+  }
+}
+
+.user-msg {
+  align-self: flex-end;
+  color: #ffffff;
+  font-weight: 500;
+  border-bottom-right-radius: 6px;
+  background: linear-gradient(180deg, #38bdf8 0%, #0284c7 52%, #0369a1 100%);
+  border: 1px solid rgba(186, 230, 253, 0.9);
+  box-shadow: 0 6px 16px rgba(2, 132, 199, 0.25),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.75);
+}
+
+.ai-msg {
+  align-self: flex-start;
+  color: var(--ink-dark);
+  border-bottom-left-radius: 6px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.92) 0%,
+    rgba(240, 253, 244, 0.8) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  border-left: 3.5px solid #4ade80;
+  box-shadow: 0 6px 16px rgba(15, 118, 110, 0.08);
+}
+
+/* ---------------------------------------------------------------------------
+   6. LIVE MICROPHONE VOLUME METER
+   --------------------------------------------------------------------------- */
+.mic-meter-container {
+  display: flex;
+  align-items: center;
+  gap: 10px;
+  padding: 8px 18px;
+  background: rgba(254, 249, 195, 0.68);
+  border-top: 1px solid rgba(255, 255, 255, 0.85);
+}
+
+.meter-label {
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: #854d0e;
+  text-transform: uppercase;
+  letter-spacing: 0.04em;
+}
+
+.meter-track {
+  flex: 1;
+  height: 8px;
+  border-radius: 999px;
+  background: rgba(255, 255, 255, 0.75);
+  border: 1px solid rgba(250, 204, 21, 0.6);
+  overflow: hidden;
+}
+
+.meter-fill {
+  height: 100%;
+  width: 8%;
+  border-radius: 999px;
+  background: linear-gradient(90deg, #4ade80 0%, #facc15 70%, #f97316 100%);
+  transition: width 0.06s linear;
+}
+
+/* ---------------------------------------------------------------------------
+   7. GLOSSY INPUT DOCK & GEL BUTTONS
+   --------------------------------------------------------------------------- */
+.input-dock {
+  display: flex;
+  align-items: center;
+  padding: 12px 16px;
+  gap: 8px;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.78) 0%,
+    rgba(224, 242, 254, 0.68) 100%
+  );
+  border-top: 1px solid rgba(255, 255, 255, 0.9);
+}
+
+.aero-input {
+  flex: 1;
+  min-width: 0;
+  padding: 11px 16px;
+  border-radius: 999px;
+  border: 1.5px solid rgba(255, 255, 255, 0.95);
+  background: rgba(255, 255, 255, 0.88);
+  color: var(--ink-dark);
+  font-size: 0.93rem;
+  outline: none;
+  box-shadow: inset 0 2px 5px rgba(2, 132, 199, 0.1);
+}
+
+.aero-input:focus {
+  background: #ffffff;
+  border-color: #38bdf8;
+  box-shadow: 0 0 0 3.5px rgba(56, 189, 248, 0.3);
+}
+
+.aero-btn {
+  border: none;
+  cursor: pointer;
+  font-weight: 700;
+  transition: transform 0.12s ease, filter 0.15s ease;
+}
+
+.aero-btn:hover:not(:disabled) {
+  filter: brightness(1.05);
+  transform: translateY(-1px);
+}
+
+.aero-btn:disabled {
+  opacity: 0.55;
+  cursor: not-allowed;
+}
+
+.send-btn {
+  padding: 11px 20px;
+  border-radius: 999px;
+  color: #ffffff;
+  font-size: 0.93rem;
+  background: linear-gradient(180deg, #86efac 0%, #22c55e 48%, #16a34a 100%);
+  border: 1px solid #bbf7d0;
+  box-shadow: 0 5px 14px rgba(22, 163, 74, 0.3),
+    inset 0 1.5px 1px rgba(255, 255, 255, 0.85);
+}
+
+.mic-btn {
+  width: 43px;
+  height: 43px;
+  border-radius: 50%;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  flex-shrink: 0;
+  color: #0369a1;
+  background: linear-gradient(180deg, #ffffff 0%, #bae6fd 52%, #7dd3fc 100%);
+  border: 1px solid #ffffff;
+  box-shadow: 0 4px 12px rgba(2, 132, 199, 0.2);
+}
+
+.mic-btn.recording {
+  color: #ffffff;
+  background: linear-gradient(180deg, #fde047 0%, #f97316 50%, #ea580c 100%);
+  border-color: #fef08a;
+  animation: aero-pulse 1.4s infinite;
+}
+
+@keyframes aero-pulse {
+  0% {
+    box-shadow: 0 0 0 0 rgba(250, 204, 21, 0.8);
+  }
+  70% {
+    box-shadow: 0 0 0 12px rgba(250, 204, 21, 0);
+  }
+  100% {
+    box-shadow: 0 0 0 0 rgba(250, 204, 21, 0);
+  }
+}
+
+/* ---------------------------------------------------------------------------
+   8. TOUCH REACTION BADGE & EXPRESSION QUICK-BAR
+   --------------------------------------------------------------------------- */
+.reaction-badge {
+  position: absolute;
+  top: 62px;
+  left: 50%;
+  transform: translateX(-50%);
+  z-index: 4;
+  padding: 7px 16px;
+  border-radius: 999px;
+  font-size: 0.84rem;
+  font-weight: 700;
+  color: #0c2d48;
+  background: linear-gradient(
+    180deg,
+    rgba(254, 249, 195, 0.95) 0%,
+    rgba(187, 247, 208, 0.9) 100%
+  );
+  border: 1.5px solid #ffffff;
+  box-shadow: 0 6px 18px rgba(2, 132, 199, 0.22);
+  pointer-events: none;
+  animation: bubble-pop 0.2s ease-out;
+}
+
+.expression-bar {
+  position: absolute;
+  bottom: 14px;
+  left: 14px;
+  right: 14px;
+  z-index: 3;
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 6px;
+  padding: 8px 10px;
+  border-radius: 20px;
+  background: rgba(255, 255, 255, 0.48);
+  backdrop-filter: blur(12px);
+  -webkit-backdrop-filter: blur(12px);
+  border: 1px solid rgba(255, 255, 255, 0.85);
+}
+
+.exp-pill-btn {
+  padding: 5px 11px;
+  border-radius: 999px;
+  font-size: 0.76rem;
+  font-weight: 700;
+  color: var(--ink-dark);
+  cursor: pointer;
+  background: linear-gradient(
+    180deg,
+    rgba(255, 255, 255, 0.9) 0%,
+    rgba(224, 242, 254, 0.72) 100%
+  );
+  border: 1px solid rgba(255, 255, 255, 0.95);
+  box-shadow: 0 2px 6px rgba(2, 132, 199, 0.12);
+  transition: transform 0.12s ease, background 0.15s ease;
+}
+
+.exp-pill-btn:hover {
+  transform: translateY(-1px);
+  background: #ffffff;
+}
+
+.exp-pill-btn.active {
+  color: #ffffff;
+  background: linear-gradient(180deg, #4ade80 0%, #16a34a 100%);
+  border-color: #bbf7d0;
+  box-shadow: 0 3px 10px rgba(22, 163, 74, 0.3);
+}
+
+/* Mobile / Narrow Screen Layout (Stacks Live2D on top, Chat below) */
+@media (max-width: 820px) {
+  .workspace {
+    flex-direction: column-reverse;
+    padding: 10px;
+    gap: 10px;
+  }
+
+  .chat-pane {
+    width: 100%;
+    min-width: 0;
+    max-width: 100%;
+    height: 52%;
+  }
+
+  .live2d-stage {
+    height: 48%;
+  }
+}

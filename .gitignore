@@ -1,0 +1,27 @@
+# Python-generated files
+__pycache__/
+*.py[oc]
+build/
+dist/
+wheels/
+*.egg-info/
+
+# Virtual environments
+.venv/
+venv/
+env/
+
+# Environment variables (rahasia)
+.env
+.env.*
+!.env.example
+
+# Cache & IDE (opsional tapi disarankan)
+.pytest_cache/
+.vscode/
+.idea/
+.DS_Store
+
+# Windows system files
+desktop.ini
+Thumbs.db

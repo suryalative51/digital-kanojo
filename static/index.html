@@ -1,0 +1,189 @@
+<!DOCTYPE html>
+<html lang="en">
+  <head>
+    <meta charset="UTF-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+    <title>Hana — Live2D AI Companion</title>
+    <link rel="stylesheet" href="/static/style.css" />
+  </head>
+  <body>
+    <!-- Ambient Frutiger Aero Bokeh & Light Orbs -->
+    <div class="aero-backdrop" aria-hidden="true">
+      <div class="orb orb-blue"></div>
+      <div class="orb orb-green"></div>
+      <div class="orb orb-yellow"></div>
+      <div class="gloss-wave"></div>
+    </div>
+
+    <!-- Split-Screen Workspace -->
+    <div class="workspace">
+      <!-- LEFT PANE: Frosted Glass Chat Container -->
+      <main class="aero-window chat-pane">
+        <header class="aero-header">
+          <div class="header-left">
+            <span class="status-orb" id="status-orb"></span>
+            <div class="title-group">
+              <h1>Hana</h1>
+              <span id="status" class="status-text">Online</span>
+            </div>
+          </div>
+
+          <div class="header-right">
+            <span id="voice-status" class="glass-pill">Voice Ready</span>
+          </div>
+        </header>
+
+        <section id="chat-box" class="chat-box" aria-live="polite">
+          <div class="message ai-msg">
+            Hey there! Type a message, tap the mic, or click on me to say hi!
+          </div>
+        </section>
+
+        <!-- Live Microphone Volume Meter -->
+        <div
+          id="mic-meter-container"
+          class="mic-meter-container hidden"
+          aria-hidden="true"
+        >
+          <span class="meter-label">Listening</span>
+          <div class="meter-track">
+            <div id="mic-meter-fill" class="meter-fill"></div>
+          </div>
+        </div>
+
+        <form id="chat-form" class="input-dock">
+          <button
+            type="button"
+            id="mic-btn"
+            class="aero-btn mic-btn"
+            title="Click to Speak"
+            aria-label="Toggle Microphone"
+          >
+            <svg
+              width="20"
+              height="20"
+              viewBox="0 0 24 24"
+              fill="none"
+              stroke="currentColor"
+              stroke-width="2.2"
+              stroke-linecap="round"
+              stroke-linejoin="round"
+            >
+              <path
+                d="M12 2a3 3 0 0 0-3 3v7a3 3 0 0 0 6 0V5a3 3 0 0 0-3-3Z"
+              ></path>
+              <path d="M19 10v2a7 7 0 0 1-14 0v-2"></path>
+              <line x1="12" y1="19" x2="12" y2="22"></line>
+            </svg>
+          </button>
+
+          <input
+            type="text"
+            id="user-input"
+            class="aero-input"
+            placeholder="Type or click the mic to talk..."
+            autocomplete="off"
+          />
+
+          <button type="submit" id="send-btn" class="aero-btn send-btn">
+            <span>Send</span>
+          </button>
+        </form>
+      </main>
+
+      <!-- RIGHT PANE: Live2D Character Stage -->
+      <section
+        id="live2d-stage"
+        class="live2d-stage"
+        aria-label="Live2D Character Stage"
+      >
+        <div id="stage-bg-layer" class="stage-bg-layer"></div>
+
+        <canvas id="live2d-canvas"></canvas>
+
+        <!-- Top Floating Stage Controls -->
+        <div class="stage-toolbar">
+          <select
+            id="model-select"
+            class="aero-select hidden"
+            title="Switch Live2D Model"
+          ></select>
+
+          <label class="slider-pill" title="Adjust Character Size">
+            <span>Scale</span>
+            <input
+              type="range"
+              id="scale-slider"
+              min="0.4"
+              max="2.0"
+              step="0.05"
+              value="1.0"
+            />
+          </label>
+
+          <label class="slider-pill" title="Adjust Vertical Position">
+            <span>Height</span>
+            <input
+              type="range"
+              id="y-slider"
+              min="-300"
+              max="300"
+              step="5"
+              value="0"
+            />
+          </label>
+
+          <button
+            type="button"
+            id="bg-btn"
+            class="stage-mini-btn"
+            title="Set Custom Background Image"
+          >
+            Wallpaper
+          </button>
+          <button
+            type="button"
+            id="bg-reset-btn"
+            class="stage-mini-btn hidden"
+            title="Reset to Default Aero Sky"
+          >
+            Reset BG
+          </button>
+          <input
+            type="file"
+            id="bg-file-input"
+            accept="image/*"
+            class="hidden"
+          />
+        </div>
+
+        <!-- Floating Touch Reaction Toast -->
+        <div
+          id="reaction-badge"
+          class="reaction-badge hidden"
+          aria-live="polite"
+        ></div>
+
+        <!-- Bottom Quick Expression Switcher Bar -->
+        <div
+          id="expression-bar"
+          class="expression-bar hidden"
+          aria-label="Character Expressions"
+        ></div>
+
+        <div id="stage-overlay-msg" class="stage-overlay-msg">
+          Loading Live2D stage...
+        </div>
+      </section>
+    </div>
+
+    <!-- Live2D Dependencies (Strict Load Order) -->
+    <script src="https://cdn.jsdelivr.net/npm/pixi.js@6.5.10/dist/browser/pixi.min.js"></script>
+    <script src="https://cubism.live2d.com/sdk-web/cubismcore/live2dcubismcore.min.js"></script>
+    <script src="https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js"></script>
+
+    <!-- Modular Live2D Controller + Main App Logic -->
+    <script src="/static/live2d-controller.js"></script>
+    <script src="/static/app.js"></script>
+  </body>
+</html>

@@ -1,0 +1,24 @@
+[project]
+name = "project-digital-kanojo"
+version = "0.1.0"
+description = "Add your description here"
+readme = "README.md"
+authors = [
+    { name = "NatsumeTakashi51", email = "suryalatifff51@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "edge-tts>=7.4.2",
+    "fastapi>=0.168.1",
+    "google-genai>=3.9.0",
+    "python-dotenv>=1.2.4",
+    "python-multipart>=0.0.34",
+    "uvicorn>=0.57.0",
+]
+
+[project.scripts]
+project-digital-kanojo = "project_digital_kanojo:main"
+
+[build-system]
+requires = ["uv_build>=0.12.5,<0.13.0"]
+build-backend = "uv_build"
