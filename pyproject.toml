@@ -11,9 +11,13 @@ dependencies = [
     "edge-tts>=7.4.2",
     "fastapi>=0.168.1",
     "google-genai>=3.9.0",
+    "numpy>=2.5.5",
     "python-dotenv>=1.2.4",
     "python-multipart>=0.0.34",
+    "sherpa-onnx>=2.0.4",
     "uvicorn>=0.57.0",
+    "vosk>=0.3.45",
+    "websockets>=17.4",
 ]
 
 [project.scripts]

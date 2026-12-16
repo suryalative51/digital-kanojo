@@ -23,7 +23,7 @@ let currentAudio = null;
 let currentAudioUrl = null;
 let currentMediaSource = null;
 
-// Shared Web Audio API nodes for Lip-Sync (reused across turns to prevent RAM leaks)
+// Shared Web Audio API nodes for Live2D Lip-Sync
 let playbackAudioCtx = null;
 let playbackAnalyser = null;
 let playbackTimeData = null;
@@ -73,7 +73,6 @@ function ensurePlaybackAnalyser() {
 }
 
 function getLiveSpeechAmplitude() {
-  // Returns a normalized 0.0 - 1.0 loudness value from active TTS playback
   if (!isSpeaking || !playbackAnalyser || !playbackTimeData) {
     return 0.0;
   }
@@ -179,7 +178,7 @@ const live2d = new Live2DController({
 live2d.init();
 
 // ---------------------------------------------------------------------------
-// 6. TEXT & AUDIO CHAT API HANDLERS
+// 6. CHAT API HANDLER
 // ---------------------------------------------------------------------------
 async function sendMessageToBackend(messageText) {
   const trimmed = messageText.trim();
@@ -211,246 +210,203 @@ async function sendMessageToBackend(messageText) {
   }
 }
 
-async function sendAudioBlobToBackend(audioBlob) {
-  if (!audioBlob || audioBlob.size < 500 || isProcessing) return;
-
-  stopCurrentAudio();
-  const userBubble = appendMessage("🎤 Transcribing voice...", "user");
-  setUIState(true, "Thinking...");
-
-  try {
-    const formData = new FormData();
-    const ext = audioBlob.type.includes("ogg") ? "ogg" : "webm";
-    formData.append("audio", audioBlob, `voice_input.${ext}`);
-
-    const response = await fetch("/api/voice-chat", {
-      method: "POST",
-      body: formData,
-    });
-
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || "Voice server error");
-
-    userBubble.textContent = data.transcript || "(Voice Message)";
-    appendMessage(data.reply, "ai");
-
-    if (data.expression) live2d.setExpression(data.expression);
-    if (data.audio_base64) playBase64Audio(data.audio_base64);
-  } catch (error) {
-    userBubble.textContent = "🎤 (Voice failed)";
-    appendMessage("Error: " + error.message, "ai");
-  } finally {
-    setUIState(false, "Online");
-    userInput.focus();
-  }
-}
-
 chatForm.addEventListener("submit", (e) => {
   e.preventDefault();
-  if (isRecording) stopActiveRecording();
+  if (isRecording) stopMicStream(false);
   sendMessageToBackend(userInput.value);
 });
 
 // ---------------------------------------------------------------------------
-// 7. LIVE MICROPHONE VOLUME METER
+// 7. UNIVERSAL 16kHz WEBSOCKET MICROPHONE (SenseVoiceSmall + Silero VAD)
 // ---------------------------------------------------------------------------
+let sttSocket = null;
 let micAudioCtx = null;
-let micAnimFrameId = null;
+let micMediaStream = null;
+let micSourceNode = null;
+let micProcessorNode = null;
 
-function startMicMeter(stream) {
-  try {
-    const AudioCtx = window.AudioContext || window.webkitAudioContext;
-    micAudioCtx = new AudioCtx();
-    const source = micAudioCtx.createMediaStreamSource(stream);
-    const analyser = micAudioCtx.createAnalyser();
-    analyser.fftSize = 256;
-    source.connect(analyser);
-
-    const dataArray = new Uint8Array(analyser.frequencyBinCount);
-    micMeterContainer.classList.remove("hidden");
-
-    function updateMeter() {
-      if (!isRecording) return;
-      analyser.getByteFrequencyData(dataArray);
-
-      let sum = 0;
-      for (let i = 0; i < dataArray.length; i++) {
-        sum += dataArray[i];
-      }
-      const avg = sum / dataArray.length;
-      const pct = Math.min(100, Math.max(8, Math.round((avg / 90) * 100)));
-      micMeterFill.style.width = `${pct}%`;
-
-      micAnimFrameId = requestAnimationFrame(updateMeter);
-    }
-
-    updateMeter();
-  } catch (err) {
-    console.warn("[Mic Meter Skipped]", err);
+function downsampleTo16kHz(float32Buffer, inputSampleRate) {
+  // """Downsamples hardware mic audio (e.g. 48kHz/44.1kHz) to 16kHz Float32 PCM."""
+  if (inputSampleRate === 16000) {
+    return float32Buffer;
   }
+  const ratio = inputSampleRate / 16000;
+  const outputLength = Math.round(float32Buffer.length / ratio);
+  const result = new Float32Array(outputLength);
+
+  let offsetResult = 0;
+  let offsetBuffer = 0;
+  while (offsetResult < result.length) {
+    const nextOffsetBuffer = Math.round((offsetResult + 1) * ratio);
+    let sum = 0;
+    let count = 0;
+    for (
+      let i = offsetBuffer;
+      i < nextOffsetBuffer && i < float32Buffer.length;
+      i++
+    ) {
+      sum += float32Buffer[i];
+      count++;
+    }
+    result[offsetResult] = count > 0 ? sum / count : 0;
+    offsetResult++;
+    offsetBuffer = nextOffsetBuffer;
+  }
+  return result;
 }
 
-function stopMicMeter() {
-  if (micAnimFrameId) {
-    cancelAnimationFrame(micAnimFrameId);
-    micAnimFrameId = null;
+function stopMicStream(flushRemaining = false) {
+  isRecording = false;
+  micBtn.classList.remove("recording");
+  micMeterFill.style.width = "8%";
+  micMeterContainer.classList.add("hidden");
+  userInput.placeholder = "Type or click the mic to talk...";
+
+  if (micProcessorNode) {
+    micProcessorNode.disconnect();
+    micProcessorNode.onaudioprocess = null;
+    micProcessorNode = null;
+  }
+  if (micSourceNode) {
+    micSourceNode.disconnect();
+    micSourceNode = null;
   }
   if (micAudioCtx) {
     micAudioCtx.close().catch(() => {});
     micAudioCtx = null;
   }
-  micMeterFill.style.width = "8%";
-  micMeterContainer.classList.add("hidden");
+  if (micMediaStream) {
+    micMediaStream.getTracks().forEach((track) => track.stop());
+    micMediaStream = null;
+  }
+
+  if (sttSocket) {
+    if (flushRemaining && sttSocket.readyState === WebSocket.OPEN) {
+      sttSocket.send("flush");
+      // Give server 400ms to return final flushed transcript before closing
+      const socketToClose = sttSocket;
+      sttSocket = null;
+      setTimeout(() => socketToClose.close(), 400);
+    } else {
+      sttSocket.close();
+      sttSocket = null;
+    }
+  }
+
+  if (!isProcessing) {
+    statusText.textContent = "Online";
+  }
 }
 
-// ---------------------------------------------------------------------------
-// 8. UNIVERSAL MICROPHONE CONTROLLER (Web Speech + MediaRecorder Fallback)
-// ---------------------------------------------------------------------------
-const SpeechRecognition =
-  window.SpeechRecognition || window.webkitSpeechRecognition;
-let recognition = null;
-let finalTranscript = "";
+async function startMicStream() {
+  if (isProcessing || isRecording) return;
 
-let mediaRecorder = null;
-let audioChunks = [];
-let activeMediaStream = null;
+  if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+    alert("Microphone access requires localhost or HTTPS in your browser.");
+    return;
+  }
 
-function stopActiveRecording() {
-  if (recognition && isRecording) recognition.stop();
-  if (mediaRecorder && mediaRecorder.state === "recording")
-    mediaRecorder.stop();
-}
+  stopCurrentAudio();
 
-if (SpeechRecognition) {
-  recognition = new SpeechRecognition();
-  recognition.lang = "en-US";
-  recognition.interimResults = true;
-  recognition.continuous = false;
+  try {
+    // 1. Open WebSocket to FastAPI SenseVoice endpoint
+    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    sttSocket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/stt`);
+    sttSocket.binaryType = "arraybuffer";
 
-  recognition.onstart = () => {
+    sttSocket.onmessage = (event) => {
+      try {
+        const payload = JSON.parse(event.data);
+        if (payload.type === "final" && payload.text) {
+          const spokenText = payload.text.trim();
+          if (spokenText) {
+            userInput.value = spokenText;
+            stopMicStream(false);
+            sendMessageToBackend(spokenText);
+          }
+        }
+      } catch (err) {
+        console.error("[STT Message Parse Error]", err);
+      }
+    };
+
+    sttSocket.onerror = (err) => {
+      console.error("[STT WebSocket Error]", err);
+      stopMicStream(false);
+    };
+
+    // Wait until WebSocket finishes connecting
+    await new Promise((resolve, reject) => {
+      sttSocket.onopen = resolve;
+      sttSocket.onerror = reject;
+    });
+
+    // 2. Capture microphone audio with browser echo & noise suppression
+    micMediaStream = await navigator.mediaDevices.getUserMedia({
+      audio: {
+        channelCount: 1,
+        echoCancellation: true,
+        noiseSuppression: true,
+        autoGainControl: true,
+      },
+    });
+
+    const AudioCtx = window.AudioContext || window.webkitAudioContext;
+    micAudioCtx = new AudioCtx();
+    micSourceNode = micAudioCtx.createMediaStreamSource(micMediaStream);
+
+    // 4096 samples (~85ms at 48kHz) balances low latency with minimal CPU overhead
+    micProcessorNode = micAudioCtx.createScriptProcessor(4096, 1, 1);
+
+    micProcessorNode.onaudioprocess = (audioEvent) => {
+      if (
+        !isRecording ||
+        !sttSocket ||
+        sttSocket.readyState !== WebSocket.OPEN
+      ) {
+        return;
+      }
+
+      const rawInput = audioEvent.inputBuffer.getChannelData(0);
+
+      // Update Frutiger Aero volume bar using RMS energy
+      let sumSq = 0;
+      for (let i = 0; i < rawInput.length; i++) {
+        sumSq += rawInput[i] * rawInput[i];
+      }
+      const rms = Math.sqrt(sumSq / rawInput.length);
+      const meterPct = Math.min(100, Math.max(8, Math.round(rms * 420)));
+      micMeterFill.style.width = `${meterPct}%`;
+
+      // Downsample to 16kHz Float32Array and stream binary PCM to Python
+      const pcm16k = downsampleTo16kHz(rawInput, micAudioCtx.sampleRate);
+      sttSocket.send(pcm16k.buffer);
+    };
+
+    micSourceNode.connect(micProcessorNode);
+    micProcessorNode.connect(micAudioCtx.destination);
+
+    // 3. Update UI into Listening Mode
     isRecording = true;
-    finalTranscript = "";
     micBtn.classList.add("recording");
     statusText.textContent = "Listening...";
-    userInput.placeholder = "Listening... speak now";
-  };
-
-  recognition.onresult = (event) => {
-    let interimTranscript = "";
-    for (let i = event.resultIndex; i < event.results.length; i++) {
-      const transcript = event.results[i][0].transcript;
-      if (event.results[i].isFinal) {
-        finalTranscript += transcript;
-      } else {
-        interimTranscript += transcript;
-      }
-    }
-    userInput.value = finalTranscript || interimTranscript;
-  };
-
-  recognition.onerror = (event) => {
-    console.warn("[Speech Recognition Warning]", event.error);
-    if (event.error === "not-allowed") {
-      alert("Microphone permission was denied in your browser.");
-    }
-  };
-
-  recognition.onend = () => {
-    isRecording = false;
-    micBtn.classList.remove("recording");
-    userInput.placeholder = "Type or click the mic to talk...";
-
-    const spokenText = (finalTranscript || userInput.value).trim();
-    if (spokenText && !isProcessing) {
-      sendMessageToBackend(spokenText);
-    } else if (!isProcessing) {
-      statusText.textContent = "Online";
-    }
-  };
-
-  micBtn.addEventListener("click", () => {
-    if (isProcessing) return;
-    if (isRecording) {
-      recognition.stop();
-    } else {
-      stopCurrentAudio();
-      userInput.value = "";
-      recognition.start();
-    }
-  });
-} else if (navigator.mediaDevices && navigator.mediaDevices.getUserMedia) {
-  micBtn.title = "Click once to start speaking, click again to send";
-
-  micBtn.addEventListener("click", async () => {
-    if (isProcessing) return;
-
-    if (isRecording && mediaRecorder) {
-      mediaRecorder.stop();
-      return;
-    }
-
-    stopCurrentAudio();
-    try {
-      activeMediaStream = await navigator.mediaDevices.getUserMedia({
-        audio: true,
-      });
-
-      const preferredTypes = [
-        "audio/ogg;codecs=opus",
-        "audio/webm;codecs=opus",
-        "audio/webm",
-      ];
-      const supportedType =
-        preferredTypes.find((t) => MediaRecorder.isTypeSupported(t)) || "";
-
-      mediaRecorder = supportedType
-        ? new MediaRecorder(activeMediaStream, { mimeType: supportedType })
-        : new MediaRecorder(activeMediaStream);
-
-      audioChunks = [];
-
-      mediaRecorder.onstart = () => {
-        isRecording = true;
-        micBtn.classList.add("recording");
-        statusText.textContent = "Recording...";
-        userInput.placeholder = "Speak now... click mic again to send";
-        startMicMeter(activeMediaStream);
-      };
-
-      mediaRecorder.ondataavailable = (event) => {
-        if (event.data && event.data.size > 0) {
-          audioChunks.push(event.data);
-        }
-      };
-
-      mediaRecorder.onstop = () => {
-        isRecording = false;
-        micBtn.classList.remove("recording");
-        userInput.placeholder = "Type or click the mic to talk...";
-        stopMicMeter();
-
-        if (activeMediaStream) {
-          activeMediaStream.getTracks().forEach((track) => track.stop());
-          activeMediaStream = null;
-        }
-
-        const finalMime = mediaRecorder.mimeType || "audio/ogg";
-        const audioBlob = new Blob(audioChunks, { type: finalMime });
-        sendAudioBlobToBackend(audioBlob);
-      };
-
-      mediaRecorder.start();
-    } catch (err) {
-      console.error("[Microphone Access Error]", err);
-      alert(
-        "Could not access microphone. Please check Firefox and Windows 11 mic permissions."
-      );
-      isRecording = false;
-      micBtn.classList.remove("recording");
-      stopMicMeter();
-    }
-  });
-} else {
-  micBtn.disabled = true;
-  voiceStatus.textContent = "Mic Unsupported";
+    userInput.placeholder = "Speak now... pauses auto-send";
+    micMeterContainer.classList.remove("hidden");
+  } catch (err) {
+    console.error("[Mic Stream Init Error]", err);
+    stopMicStream(false);
+    alert(
+      "Could not start microphone stream. Check browser mic permissions and server console."
+    );
+  }
 }
+
+micBtn.title = "Click to speak (auto-sends when you pause)";
+micBtn.addEventListener("click", () => {
+  if (isProcessing) return;
+  if (isRecording) {
+    stopMicStream(true);
+  } else {
+    startMicStream();
+  }
+});

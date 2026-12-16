@@ -1,3 +1,4 @@
+import asyncio
 import base64
 import json
 import os
@@ -5,13 +6,15 @@ import re
 from pathlib import Path
 from typing import Literal
 import edge_tts
+import numpy as np
 from dotenv import load_dotenv
-from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
 from pydantic import BaseModel
+from stt_engine import SenseVoiceEngine
 
 # ---------------------------------------------------------------------------
 # 1. ENVIRONMENT & CONFIGURATION
@@ -22,7 +25,10 @@ API_KEY = os.getenv("GEMINI_API_KEY")
 if not API_KEY:
     raise RuntimeError("GEMINI_API_KEY is missing! Please check your .env file.")
 
-TTS_VOICE = "en-US-AvaNeural"
+GEMINI_MODEL = "gemini-3.5-flash-lite"
+
+# en-US-AvaNeural for english
+TTS_VOICE = "ja-JP-NanamiNeural"
 TTS_RATE = "+5%"
 TTS_PITCH = "+2Hz"
 
@@ -64,8 +70,7 @@ ExpressionName = Literal[
 ]
 
 
-class VoiceChatResponse(BaseModel):
-    transcript: str
+class ChatReplySchema(BaseModel):
     reply: str
     expression: ExpressionName = "Neutral"
 
@@ -73,14 +78,17 @@ class VoiceChatResponse(BaseModel):
 client = genai.Client(api_key=API_KEY)
 
 chat_session = client.aio.chats.create(
-    model="gemini-3.5-flash-lite",
+    model=GEMINI_MODEL,
     config=types.GenerateContentConfig(
         system_instruction=CHARACTER_PERSONA,
         temperature=0.8,
         response_mime_type="application/json",
-        response_schema=VoiceChatResponse,
+        response_schema=ChatReplySchema,
     ),
 )
+
+# Initialize modular SenseVoiceSmall INT8 + Silero VAD engine
+stt_engine = SenseVoiceEngine(models_dir="models/stt", num_threads=2)
 
 app = FastAPI(title="AI Companion API")
 
@@ -127,16 +135,16 @@ async def generate_speech_base64(text: str) -> str | None:
         return None
 
 
-def extract_structured_reply(response) -> VoiceChatResponse:
+def extract_structured_reply(response) -> ChatReplySchema:
     """Safely extracts the parsed Pydantic model from Gemini's response."""
     if response.parsed is not None:
         return response.parsed
     data = json.loads(response.text)
-    return VoiceChatResponse(**data)
+    return ChatReplySchema(**data)
 
 
 # ---------------------------------------------------------------------------
-# 4. API ENDPOINTS
+# 4. API & WEBSOCKET ENDPOINTS
 # ---------------------------------------------------------------------------
 @app.get("/api/models")
 def list_live2d_models():
@@ -152,7 +160,7 @@ def list_live2d_models():
 
 @app.post("/api/chat")
 async def chat(request: ChatRequest):
-    """Handles typed text messages and Web Speech transcripts."""
+    """Handles typed text messages and SenseVoice transcribed speech."""
     user_text = request.message.strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
@@ -163,54 +171,57 @@ async def chat(request: ChatRequest):
         audio_base64 = await generate_speech_base64(parsed.reply)
 
         return {
-            "transcript": user_text,
             "reply": parsed.reply,
             "expression": parsed.expression,
             "audio_base64": audio_base64,
         }
 
     except Exception as e:
-        print(f"[Text Chat Error] {e}")
+        print(f"[Chat Error] {e}")
         raise HTTPException(status_code=500, detail="Failed to process chat request.")
 
 
-@app.post("/api/voice-chat")
-async def voice_chat(audio: UploadFile = File(...)):
-    """Handles raw microphone audio blobs from Firefox/Safari/Mobile."""
+@app.websocket("/ws/stt")
+async def websocket_stt(websocket: WebSocket):
+    """
+    Universal Speech-to-Text WebSocket (works in Firefox, Helium, Chrome, Edge, Safari).
+    Receives raw 16 kHz Float32 PCM audio chunks, detects speech segments via Silero VAD,
+    and returns punctuated transcripts from SenseVoiceSmall INT8.
+    """
+    await websocket.accept()
+    vad = stt_engine.create_vad()
+
+    async def process_vad_segments() -> None:
+        while not vad.empty():
+            segment = vad.front
+            samples = list(segment.samples)
+            vad.pop()
+
+            # Run ONNX CPU inference on a background thread so FastAPI stays responsive
+            transcript = await asyncio.to_thread(stt_engine.transcribe_samples, samples)
+            if transcript:
+                await websocket.send_json({"type": "final", "text": transcript})
+
     try:
-        audio_bytes = await audio.read()
-        if not audio_bytes or len(audio_bytes) < 500:
-            raise HTTPException(status_code=400, detail="Recorded audio was empty or too short.")
+        while True:
+            message = await websocket.receive()
 
-        raw_mime = audio.content_type or "audio/ogg"
-        clean_mime = raw_mime.split(";")[0].strip()
+            if "bytes" in message and message["bytes"] is not None:
+                # Convert incoming Float32Array bytes into a 1D numpy float32 array
+                pcm_chunk = np.frombuffer(message["bytes"], dtype=np.float32)
+                if pcm_chunk.size > 0:
+                    vad.accept_waveform(pcm_chunk)
+                    await process_vad_segments()
 
-        audio_part = types.Part.from_bytes(
-            data=audio_bytes,
-            mime_type=clean_mime,
-        )
-        instruction = (
-            "Listen to the user's voice recording. Put the exact transcription of what "
-            "they said into 'transcript', your spoken answer into 'reply', and the matching "
-            "facial expression into 'expression'."
-        )
+            elif "text" in message and message["text"] == "flush":
+                # Manual stop clicked by user: flush remaining speech in VAD buffer
+                vad.flush()
+                await process_vad_segments()
 
-        response = await chat_session.send_message([audio_part, instruction])
-        parsed = extract_structured_reply(response)
-        audio_base64 = await generate_speech_base64(parsed.reply)
-
-        return {
-            "transcript": parsed.transcript,
-            "reply": parsed.reply,
-            "expression": parsed.expression,
-            "audio_base64": audio_base64,
-        }
-
-    except HTTPException:
-        raise
-    except Exception as e:
-        print(f"[Voice Chat Error] {e}")
-        raise HTTPException(status_code=500, detail="Failed to process voice audio.")
+    except WebSocketDisconnect:
+        pass
+    except Exception as ws_err:
+        print(f"[STT WebSocket Error] {ws_err}")
 
 
 # ---------------------------------------------------------------------------
