@@ -99,9 +99,9 @@ class SenseVoiceEngine:
         vad_config = sherpa_onnx.VadModelConfig()
         vad_config.silero_vad.model = str(self.vad_model_path)
         vad_config.silero_vad.threshold = 0.50
-        vad_config.silero_vad.min_silence_duration = 2.0   # <-- Change 0.55 to 3.0 seconds
+        vad_config.silero_vad.min_silence_duration = 1.0   # <-- Change 0.55 to 3.0 seconds
         vad_config.silero_vad.min_speech_duration = 0.25
-        vad_config.silero_vad.max_speech_duration = 30.0   # Optional: bump from 20.0 to 30.0 for longer sentences
+        vad_config.silero_vad.max_speech_duration = 20.0   # Optional: bump from 20.0 to 30.0 for longer sentences
         vad_config.sample_rate = self.sample_rate
 
         return sherpa_onnx.VoiceActivityDetector(vad_config, buffer_size_in_seconds=30)

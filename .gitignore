@@ -5,18 +5,19 @@ build/
 dist/
 wheels/
 *.egg-info/
+pyproject.toml
 
 # Virtual environments
 .venv/
 venv/
 env/
 
-# Environment variables (rahasia)
+# Environment variables
 .env
 .env.*
 !.env.example
 
-# Cache & IDE (opsional tapi disarankan)
+# Cache & IDE
 .pytest_cache/
 .vscode/
 .idea/
@@ -25,3 +26,6 @@ env/
 # Windows system files
 desktop.ini
 Thumbs.db
+
+# MKCERT
+certs/

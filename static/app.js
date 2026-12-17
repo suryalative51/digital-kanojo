@@ -1,6 +1,7 @@
 // ---------------------------------------------------------------------------
 // 1. DOM ELEMENT REFERENCES
 // ---------------------------------------------------------------------------
+const chatPane = document.getElementById("chat-pane");
 const chatBox = document.getElementById("chat-box");
 const chatForm = document.getElementById("chat-form");
 const userInput = document.getElementById("user-input");
@@ -9,12 +10,47 @@ const micBtn = document.getElementById("mic-btn");
 const statusText = document.getElementById("status");
 const statusOrb = document.getElementById("status-orb");
 const voiceStatus = document.getElementById("voice-status");
+const characterTitle = document.getElementById("character-title");
+
 const micMeterContainer = document.getElementById("mic-meter-container");
 const micMeterFill = document.getElementById("mic-meter-fill");
+
+// Sidebar & Settings
+const sidebarToggleBtn = document.getElementById("sidebar-toggle-btn");
+const sidebarCloseBtn = document.getElementById("sidebar-close-btn");
+const sidebarBackdrop = document.getElementById("sidebar-backdrop");
+const leftSidebar = document.getElementById("left-sidebar");
+const activeModelNameEl = document.getElementById("active-model-name");
+
+const exportChatBtn = document.getElementById("export-chat-btn");
+const importChatBtn = document.getElementById("import-chat-btn");
+const importChatInput = document.getElementById("import-chat-input");
+const resetChatBtn = document.getElementById("reset-chat-btn");
+const themeToggleBtn = document.getElementById("theme-toggle-btn");
+const themeToggleLabel = document.getElementById("theme-toggle-label");
+
+// Compact Stage Popovers
+const expToggleBtn = document.getElementById("exp-toggle-btn");
+const stageSettingsBtn = document.getElementById("stage-settings-btn");
+const expPopover = document.getElementById("expression-popover");
+const stageSettingsPopover = document.getElementById("stage-settings-popover");
+
+// Mobile Portrait Floating Dock
+const mobileVoiceDock = document.getElementById("mobile-voice-dock");
+const mobileMicBtn = document.getElementById("mobile-mic-btn");
+const mobileChatToggleBtn = document.getElementById("mobile-chat-toggle-btn");
+const mobileChatCloseBtn = document.getElementById("mobile-chat-close-btn");
+const floatingChatBubble = document.getElementById("floating-chat-bubble");
+const floatingBubbleRole = document.getElementById("floating-bubble-role");
+const floatingBubbleText = document.getElementById("floating-bubble-text");
+const mobileListeningPill = document.getElementById("mobile-listening-pill");
+const mobileStatusLabel = document.getElementById("mobile-status-label");
+const mobileMicMeterFill = document.getElementById("mobile-mic-meter-fill");
 
 // ---------------------------------------------------------------------------
 // 2. APPLICATION STATE
 // ---------------------------------------------------------------------------
+let activeCharacterName = "Hana";
 let isProcessing = false;
 let isRecording = false;
 let isSpeaking = false;
@@ -23,20 +59,117 @@ let currentAudio = null;
 let currentAudioUrl = null;
 let currentMediaSource = null;
 
-// Shared Web Audio API nodes for Live2D Lip-Sync
 let playbackAudioCtx = null;
 let playbackAnalyser = null;
 let playbackTimeData = null;
 
 // ---------------------------------------------------------------------------
-// 3. UI HELPER FUNCTIONS
+// 3. THEME TOGGLE (DARK BLUE FRUTIGER AERO)
 // ---------------------------------------------------------------------------
-function appendMessage(text, sender) {
+const THEME_STORAGE_KEY = "aero_dark_mode";
+
+function applyTheme(isDark) {
+  document.body.classList.toggle("dark-mode", isDark);
+  themeToggleLabel.textContent = isDark ? "Light Mode" : "Dark Mode";
+  try {
+    localStorage.setItem(THEME_STORAGE_KEY, isDark ? "1" : "0");
+  } catch (_) {}
+}
+
+// Restore saved theme immediately on load
+applyTheme(localStorage.getItem(THEME_STORAGE_KEY) === "1");
+
+themeToggleBtn.addEventListener("click", () => {
+  const nextIsDark = !document.body.classList.contains("dark-mode");
+  applyTheme(nextIsDark);
+});
+
+// ---------------------------------------------------------------------------
+// 4. COLLAPSIBLE SIDEBAR, STAGE POPOVERS & MOBILE CHAT SHEET
+// ---------------------------------------------------------------------------
+function setSidebarOpen(open) {
+  leftSidebar.classList.toggle("open", open);
+  sidebarBackdrop.classList.toggle("hidden", !open);
+  sidebarToggleBtn.setAttribute("aria-expanded", String(open));
+}
+
+sidebarToggleBtn.addEventListener("click", () => {
+  setSidebarOpen(!leftSidebar.classList.contains("open"));
+});
+sidebarCloseBtn.addEventListener("click", () => setSidebarOpen(false));
+sidebarBackdrop.addEventListener("click", () => setSidebarOpen(false));
+
+function closeStagePopovers() {
+  expPopover.classList.add("hidden");
+  stageSettingsPopover.classList.add("hidden");
+  expToggleBtn.classList.remove("active");
+  stageSettingsBtn.classList.remove("active");
+  expToggleBtn.setAttribute("aria-expanded", "false");
+  stageSettingsBtn.setAttribute("aria-expanded", "false");
+}
+
+expToggleBtn.addEventListener("click", () => {
+  const willOpen = expPopover.classList.contains("hidden");
+  closeStagePopovers();
+  if (willOpen) {
+    expPopover.classList.remove("hidden");
+    expToggleBtn.classList.add("active");
+    expToggleBtn.setAttribute("aria-expanded", "true");
+  }
+});
+
+stageSettingsBtn.addEventListener("click", () => {
+  const willOpen = stageSettingsPopover.classList.contains("hidden");
+  closeStagePopovers();
+  if (willOpen) {
+    stageSettingsPopover.classList.remove("hidden");
+    stageSettingsBtn.classList.add("active");
+    stageSettingsBtn.setAttribute("aria-expanded", "true");
+  }
+});
+
+// Mobile Chat Sheet (starts collapsed)
+function setMobileChatOpen(open) {
+  chatPane.classList.toggle("mobile-open", open);
+  mobileVoiceDock.classList.toggle("chat-open", open);
+}
+
+mobileChatToggleBtn.addEventListener("click", () => setMobileChatOpen(true));
+mobileChatCloseBtn.addEventListener("click", () => setMobileChatOpen(false));
+floatingChatBubble.addEventListener("click", () => setMobileChatOpen(true));
+
+document.addEventListener("keydown", (e) => {
+  if (e.key === "Escape") {
+    setSidebarOpen(false);
+    closeStagePopovers();
+  }
+});
+
+// ---------------------------------------------------------------------------
+// 5. UI HELPERS (CHAT BUBBLES, FLOATING MOBILE SUBTITLE, LOCK STATE)
+// ---------------------------------------------------------------------------
+function updateFloatingBubble(text, sender) {
+  if (!text) {
+    floatingChatBubble.classList.add("hidden");
+    return;
+  }
+  floatingChatBubble.classList.toggle("user", sender === "user");
+  floatingBubbleRole.textContent =
+    sender === "user" ? "You" : activeCharacterName;
+  floatingBubbleText.textContent = text;
+  floatingChatBubble.classList.remove("hidden");
+}
+
+function appendMessage(text, sender, updateFloating = true) {
   const msgDiv = document.createElement("div");
   msgDiv.classList.add("message", sender === "user" ? "user-msg" : "ai-msg");
   msgDiv.textContent = text;
   chatBox.appendChild(msgDiv);
   chatBox.scrollTop = chatBox.scrollHeight;
+
+  if (updateFloating) {
+    updateFloatingBubble(text, sender);
+  }
   return msgDiv;
 }
 
@@ -45,17 +178,28 @@ function setUIState(locked, statusLabel) {
   userInput.disabled = locked;
   sendBtn.disabled = locked;
   micBtn.disabled = locked;
+  mobileMicBtn.disabled = locked;
   statusText.textContent = statusLabel;
+  statusOrb.classList.toggle("busy", locked);
 
+  // Keep mobile status pill visible while thinking
   if (locked) {
-    statusOrb.classList.add("busy");
-  } else {
-    statusOrb.classList.remove("busy");
+    mobileStatusLabel.textContent = statusLabel;
+    mobileMicMeterFill.style.width = "35%";
+    mobileListeningPill.classList.remove("hidden");
+  } else if (!isRecording) {
+    mobileListeningPill.classList.add("hidden");
   }
 }
 
+function setMicMeterPercent(pct) {
+  const clamped = `${Math.min(100, Math.max(8, pct))}%`;
+  micMeterFill.style.width = clamped;
+  mobileMicMeterFill.style.width = clamped;
+}
+
 // ---------------------------------------------------------------------------
-// 4. WEB AUDIO ANALYSER & ZERO-LEAK PLAYBACK ENGINE
+// 6. WEB AUDIO ANALYSER & ZERO-LEAK PLAYBACK ENGINE
 // ---------------------------------------------------------------------------
 function ensurePlaybackAnalyser() {
   if (!playbackAudioCtx) {
@@ -76,7 +220,6 @@ function getLiveSpeechAmplitude() {
   if (!isSpeaking || !playbackAnalyser || !playbackTimeData) {
     return 0.0;
   }
-
   playbackAnalyser.getByteTimeDomainData(playbackTimeData);
 
   let sumSquares = 0;
@@ -85,13 +228,11 @@ function getLiveSpeechAmplitude() {
     sumSquares += normalized * normalized;
   }
   const rms = Math.sqrt(sumSquares / playbackTimeData.length);
-
   return Math.min(1.0, Math.max(0.0, rms * 5.2));
 }
 
 function stopCurrentAudio() {
   isSpeaking = false;
-
   if (currentMediaSource) {
     try {
       currentMediaSource.disconnect();
@@ -135,15 +276,8 @@ function playBase64Audio(base64String) {
       isSpeaking = true;
       voiceStatus.textContent = "Speaking...";
     };
-
-    currentAudio.onended = () => {
-      stopCurrentAudio();
-    };
-
-    currentAudio.onerror = (err) => {
-      console.error("[Audio Playback Error]", err);
-      stopCurrentAudio();
-    };
+    currentAudio.onended = () => stopCurrentAudio();
+    currentAudio.onerror = () => stopCurrentAudio();
 
     currentAudio.play().catch((err) => {
       console.warn("[Autoplay Blocked]", err);
@@ -157,7 +291,7 @@ function playBase64Audio(base64String) {
 }
 
 // ---------------------------------------------------------------------------
-// 5. INITIALIZE MODULAR LIVE2D CONTROLLER
+// 7. INITIALIZE MODULAR LIVE2D CONTROLLER
 // ---------------------------------------------------------------------------
 const live2d = new Live2DController({
   stageEl: document.getElementById("live2d-stage"),
@@ -166,24 +300,34 @@ const live2d = new Live2DController({
   overlayMsgEl: document.getElementById("stage-overlay-msg"),
   reactionBadgeEl: document.getElementById("reaction-badge"),
   expressionBarEl: document.getElementById("expression-bar"),
-  modelSelectEl: document.getElementById("model-select"),
   scaleSliderEl: document.getElementById("scale-slider"),
   ySliderEl: document.getElementById("y-slider"),
   bgBtnEl: document.getElementById("bg-btn"),
   bgResetBtnEl: document.getElementById("bg-reset-btn"),
   bgFileInputEl: document.getElementById("bg-file-input"),
   getSpeechAmplitude: getLiveSpeechAmplitude,
+  onModelInfoLoaded: (info) => {
+    if (info.character_name) {
+      activeCharacterName = info.character_name;
+      characterTitle.textContent = info.character_name;
+      document.title = `${info.character_name} — AI Companion`;
+    }
+    if (info.display_name) {
+      activeModelNameEl.textContent = `${info.display_name} (${info.model_key})`;
+    }
+  },
 });
 
 live2d.init();
 
 // ---------------------------------------------------------------------------
-// 6. CHAT API HANDLER
+// 8. CHAT SEND, RESET, EXPORT & IMPORT
 // ---------------------------------------------------------------------------
 async function sendMessageToBackend(messageText) {
   const trimmed = messageText.trim();
   if (!trimmed || isProcessing) return;
 
+  ensurePlaybackAnalyser(); // Warm up audio inside user flow (helps mobile Chrome/Safari)
   stopCurrentAudio();
   appendMessage(trimmed, "user");
   userInput.value = "";
@@ -198,6 +342,7 @@ async function sendMessageToBackend(messageText) {
 
     const data = await response.json();
     if (!response.ok) throw new Error(data.detail || "Server error");
+    if (data.stale) return; // Ignored because user reset or imported mid-reply
 
     appendMessage(data.reply, "ai");
     if (data.expression) live2d.setExpression(data.expression);
@@ -206,7 +351,7 @@ async function sendMessageToBackend(messageText) {
     appendMessage("Error: " + error.message, "ai");
   } finally {
     setUIState(false, "Online");
-    userInput.focus();
+    if (window.innerWidth > 820) userInput.focus();
   }
 }
 
@@ -216,8 +361,108 @@ chatForm.addEventListener("submit", (e) => {
   sendMessageToBackend(userInput.value);
 });
 
+// --- RESET CHAT (uses standard confirm() dialog) ---
+resetChatBtn.addEventListener("click", async () => {
+  const approved = confirm(
+    "Reset this chat session and start fresh? Unsaved messages will be lost."
+  );
+  if (!approved) return;
+
+  if (isRecording) stopMicStream(false);
+  stopCurrentAudio();
+
+  try {
+    const res = await fetch("/api/chat/reset", { method: "POST" });
+    if (!res.ok) throw new Error("Failed to reset chat on server.");
+
+    chatBox.innerHTML = "";
+    appendMessage(
+      "Chat cleared! Let's start fresh—what's on your mind?",
+      "ai",
+      false
+    );
+    updateFloatingBubble("", "ai");
+    live2d.setExpression("Neutral");
+    setUIState(false, "Online");
+    setSidebarOpen(false);
+  } catch (err) {
+    alert("Could not reset chat: " + err.message);
+  }
+});
+
+// --- EXPORT CHAT (.txt download) ---
+exportChatBtn.addEventListener("click", async () => {
+  try {
+    const res = await fetch("/api/chat/export");
+    if (!res.ok) throw new Error("Failed to export chat.");
+
+    const blob = await res.blob();
+    const disposition = res.headers.get("Content-Disposition") || "";
+    const match = disposition.match(/filename="?([^"]+)"?/);
+    const filename = match ? match[1] : "chat_export.txt";
+
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = filename;
+    document.body.appendChild(a);
+    a.click();
+    a.remove();
+    URL.revokeObjectURL(url);
+  } catch (err) {
+    alert("Export failed: " + err.message);
+  }
+});
+
+// --- IMPORT CHAT (.txt restore into Gemini memory + UI) ---
+importChatBtn.addEventListener("click", () => {
+  importChatInput.value = "";
+  importChatInput.click();
+});
+
+importChatInput.addEventListener("change", async () => {
+  const file = importChatInput.files?.[0];
+  if (!file) return;
+
+  if (isRecording) stopMicStream(false);
+  stopCurrentAudio();
+
+  try {
+    const textContent = await file.text();
+    const res = await fetch("/api/chat/import", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ content: textContent }),
+    });
+
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Could not import chat.");
+
+    chatBox.innerHTML = "";
+    const restored = data.messages || [];
+    restored.forEach((m) => {
+      const sender = m.role === "user" ? "user" : "ai";
+      appendMessage(m.text, sender, false);
+    });
+
+    if (restored.length > 0) {
+      const last = restored[restored.length - 1];
+      updateFloatingBubble(last.text, last.role === "user" ? "user" : "ai");
+      if (last.role === "model" && last.expression) {
+        live2d.setExpression(last.expression);
+      }
+    }
+
+    setUIState(false, "Online");
+    setSidebarOpen(false);
+    live2d.showReactionBadge(`Loaded ${data.count} messages`);
+  } catch (err) {
+    alert("Import failed: " + err.message);
+  }
+});
+
 // ---------------------------------------------------------------------------
-// 7. UNIVERSAL 16kHz WEBSOCKET MICROPHONE (SenseVoiceSmall + Silero VAD)
+// 9. UNIVERSAL 16kHz WEBSOCKET MICROPHONE (SenseVoiceSmall + Silero VAD)
 // ---------------------------------------------------------------------------
 let sttSocket = null;
 let micAudioCtx = null;
@@ -226,10 +471,8 @@ let micSourceNode = null;
 let micProcessorNode = null;
 
 function downsampleTo16kHz(float32Buffer, inputSampleRate) {
-  // """Downsamples hardware mic audio (e.g. 48kHz/44.1kHz) to 16kHz Float32 PCM."""
-  if (inputSampleRate === 16000) {
-    return float32Buffer;
-  }
+  if (inputSampleRate === 16000) return float32Buffer;
+
   const ratio = inputSampleRate / 16000;
   const outputLength = Math.round(float32Buffer.length / ratio);
   const result = new Float32Array(outputLength);
@@ -258,8 +501,10 @@ function downsampleTo16kHz(float32Buffer, inputSampleRate) {
 function stopMicStream(flushRemaining = false) {
   isRecording = false;
   micBtn.classList.remove("recording");
-  micMeterFill.style.width = "8%";
+  mobileMicBtn.classList.remove("recording");
+  setMicMeterPercent(8);
   micMeterContainer.classList.add("hidden");
+  if (!isProcessing) mobileListeningPill.classList.add("hidden");
   userInput.placeholder = "Type or click the mic to talk...";
 
   if (micProcessorNode) {
@@ -283,7 +528,6 @@ function stopMicStream(flushRemaining = false) {
   if (sttSocket) {
     if (flushRemaining && sttSocket.readyState === WebSocket.OPEN) {
       sttSocket.send("flush");
-      // Give server 400ms to return final flushed transcript before closing
       const socketToClose = sttSocket;
       sttSocket = null;
       setTimeout(() => socketToClose.close(), 400);
@@ -293,9 +537,7 @@ function stopMicStream(flushRemaining = false) {
     }
   }
 
-  if (!isProcessing) {
-    statusText.textContent = "Online";
-  }
+  if (!isProcessing) statusText.textContent = "Online";
 }
 
 async function startMicStream() {
@@ -306,10 +548,10 @@ async function startMicStream() {
     return;
   }
 
+  ensurePlaybackAnalyser(); // Unlocks mobile audio playback on mic tap gesture
   stopCurrentAudio();
 
   try {
-    // 1. Open WebSocket to FastAPI SenseVoice endpoint
     const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
     sttSocket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/stt`);
     sttSocket.binaryType = "arraybuffer";
@@ -330,18 +572,13 @@ async function startMicStream() {
       }
     };
 
-    sttSocket.onerror = (err) => {
-      console.error("[STT WebSocket Error]", err);
-      stopMicStream(false);
-    };
+    sttSocket.onerror = () => stopMicStream(false);
 
-    // Wait until WebSocket finishes connecting
     await new Promise((resolve, reject) => {
       sttSocket.onopen = resolve;
       sttSocket.onerror = reject;
     });
 
-    // 2. Capture microphone audio with browser echo & noise suppression
     micMediaStream = await navigator.mediaDevices.getUserMedia({
       audio: {
         channelCount: 1,
@@ -353,32 +590,23 @@ async function startMicStream() {
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     micAudioCtx = new AudioCtx();
+    if (micAudioCtx.state === "suspended") {
+      await micAudioCtx.resume().catch(() => {});
+    }
     micSourceNode = micAudioCtx.createMediaStreamSource(micMediaStream);
-
-    // 4096 samples (~85ms at 48kHz) balances low latency with minimal CPU overhead
     micProcessorNode = micAudioCtx.createScriptProcessor(4096, 1, 1);
 
     micProcessorNode.onaudioprocess = (audioEvent) => {
-      if (
-        !isRecording ||
-        !sttSocket ||
-        sttSocket.readyState !== WebSocket.OPEN
-      ) {
+      if (!isRecording || !sttSocket || sttSocket.readyState !== WebSocket.OPEN)
         return;
-      }
 
       const rawInput = audioEvent.inputBuffer.getChannelData(0);
-
-      // Update Frutiger Aero volume bar using RMS energy
       let sumSq = 0;
-      for (let i = 0; i < rawInput.length; i++) {
+      for (let i = 0; i < rawInput.length; i++)
         sumSq += rawInput[i] * rawInput[i];
-      }
       const rms = Math.sqrt(sumSq / rawInput.length);
-      const meterPct = Math.min(100, Math.max(8, Math.round(rms * 420)));
-      micMeterFill.style.width = `${meterPct}%`;
+      setMicMeterPercent(Math.round(rms * 420));
 
-      // Downsample to 16kHz Float32Array and stream binary PCM to Python
       const pcm16k = downsampleTo16kHz(rawInput, micAudioCtx.sampleRate);
       sttSocket.send(pcm16k.buffer);
     };
@@ -386,12 +614,14 @@ async function startMicStream() {
     micSourceNode.connect(micProcessorNode);
     micProcessorNode.connect(micAudioCtx.destination);
 
-    // 3. Update UI into Listening Mode
     isRecording = true;
     micBtn.classList.add("recording");
+    mobileMicBtn.classList.add("recording");
     statusText.textContent = "Listening...";
+    mobileStatusLabel.textContent = "Listening...";
     userInput.placeholder = "Speak now... pauses auto-send";
     micMeterContainer.classList.remove("hidden");
+    mobileListeningPill.classList.remove("hidden");
   } catch (err) {
     console.error("[Mic Stream Init Error]", err);
     stopMicStream(false);
@@ -401,12 +631,14 @@ async function startMicStream() {
   }
 }
 
-micBtn.title = "Click to speak (auto-sends when you pause)";
-micBtn.addEventListener("click", () => {
+function toggleMicrophone() {
   if (isProcessing) return;
   if (isRecording) {
     stopMicStream(true);
   } else {
     startMicStream();
   }
-});
+}
+
+micBtn.addEventListener("click", toggleMicrophone);
+mobileMicBtn.addEventListener("click", toggleMicrophone);
