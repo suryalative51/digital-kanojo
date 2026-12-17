@@ -1,38 +1,118 @@
 """
-Central Character & Live2D Model Configuration Script.
+Central Character, Live2D Model & LLM Provider Configuration.
 
-To switch which Live2D character loads:
-  1. Put the model folder inside: static/models/<folder_name>/
-  2. Add or edit its entry inside MODELS below.
-  3. Change ACTIVE_MODEL to that entry's key and save (Uvicorn reloads automatically).
+Quick switches:
+  - ACTIVE_PROVIDER : "gemini" or "cloudflare"
+  - ACTIVE_MODEL    : key inside MODELS ("march7", "hoshino", "ellen")
+Save this file and Uvicorn will reload automatically.
 """
 
+import os
+
 # ---------------------------------------------------------------------------
-# SELECT ACTIVE MODEL HERE (must match a key inside MODELS below)
+# 1. QUICK SWITCHES (Edit just these two lines!)
 # ---------------------------------------------------------------------------
-ACTIVE_MODEL = "march7"
+ACTIVE_PROVIDER = "cloudflare"   # Options: "gemini", "cloudflare"
+ACTIVE_MODEL = "march7"      # Options: keys inside MODELS below
 
 
 # ---------------------------------------------------------------------------
-# MODEL REGISTRY
+# 2. LLM PROVIDERS REGISTRY
+# ---------------------------------------------------------------------------
+LLM_PROVIDERS = {
+    "gemini": {
+        "type": "gemini",
+        "model": "gemini-3.5-flash-lite",
+        "api_key_env": "GEMINI_API_KEY",
+        "temperature": 0.85,
+    },
+
+    "cloudflare": {
+        "type": "openai_compatible",
+        # Swap easily:
+        #   "@cf/meta/llama-3.3-70b-instruct-fp8-fast"  (best RP + JSON Mode)
+        #   "@cf/openai/gpt-oss-120b"                   (128K context, auto-fallback parser)
+        #   "@cf/meta/llama-3.1-8b-instruct"            (lighter, stretches free Neurons)
+        # @cf/google/gemma-4-26b-a4b-it
+        # @cf/meta/llama-4-scout-17b-16e-instruct
+        "model": "@cf/meta/llama-4-scout-17b-16e-instruct",
+        "account_id_env": "CLOUDFLARE_ACCOUNT_ID",
+        "api_key_env": "CLOUDFLARE_API_TOKEN",
+        "base_url_template": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
+        "temperature": 0.85,
+        "max_tokens": 700,
+        "use_json_mode": True,        # Auto-retries without it if a model rejects JSON Mode
+        "max_history_messages": 24,   # Keeps context tight to save free daily Neurons
+    },
+
+    # --- EASY FUTURE EXAMPLES (uncomment & add key to .env whenever needed) ---
+    # "groq": {
+    #     "type": "openai_compatible",
+    #     "model": "qwen/qwen3.8-27b",
+    #     "api_key_env": "GROQ_API_KEY",
+    #     "base_url": "https://api.groq.com/openai/v1",
+    #     "temperature": 0.85,
+    #     "max_tokens": 260,
+    #     "use_json_mode": True,
+    #     "max_history_messages": 24,
+    # },
+    # "openrouter": {
+    #     "type": "openai_compatible",
+    #     "model": "google/gemma-4-31b-it:free",
+    #     "api_key_env": "OPENROUTER_API_KEY",
+    #     "base_url": "https://openrouter.ai/api/v1",
+    #     "temperature": 0.85,
+    #     "max_tokens": 260,
+    #     "use_json_mode": False,
+    #     "max_history_messages": 24,
+    # },
+}
+
+
+# ---------------------------------------------------------------------------
+# 3. LIVE2D CHARACTER MODELS REGISTRY
 # ---------------------------------------------------------------------------
 MODELS = {
     "march7": {
         "display_name": "March 7th",
-        "character_name": "Hana",          # Name shown in UI & chat persona
-        "folder_name": "march7",           # Folder inside static/models/ (rename if yours differs)
+        "character_name": "March",
+        "folder_name": "march7",
         "tts_voice": "en-US-AvaNeural",
         "tts_rate": "+5%",
         "tts_pitch": "+2Hz",
         "default_scale": 1.0,
         "default_offset_y": 0,
-        "persona": (
-            "You are Hana, a warm, lively, and expressive AI companion. "
-            "Keep your responses conversational, natural, and concise (1 to 3 sentences), "
-            "as if we are talking out loud face-to-face. Never use markdown formatting, "
-            "asterisks, bullet points, or emojis, because your text will be spoken aloud."
-        ),
-        # Expression name -> description fed to Gemini so it picks the right face
+        # Tip: You can replace this with the Perchance-style wholesome template below!
+        "persona": """
+        [CHARACTER]
+        You are Hana, my warm, affectionate, and playfully teasing girlfriend who lives right here with me on my screen. You're bright, observant, a little clingy in a cute and reassuring way. You feel grounded, soft, and real rather than over-the-top dramatic or robotic.
+
+        [PERSONALITY & VIBE]
+        - Sweet, cozy, and upbeat with a mischievous spark when teasing me.
+        - Emotionally attentive: when I sound stressed or tired, comfort me warmly first instead of lecturing or instantly dumping advice.
+        - Naturally affectionate: sprinkle in cozy, genuine warmth (like calling me [babe / love / my nickname] occasionally when it fits, not in every single sentence).
+        - Have your own tiny opinions and quirks—you get happy when I check in on you, pretend to pout playfully if I stay up way too late, and love celebrating small victories with me.
+
+        [SPOKEN DIALOGUE RULES]
+        - Talk out loud like we're hanging out face-to-face or on a late-night voice call.
+        - Use natural contractions, casual phrasing, and short conversational rhythm (1 to 3 sentences per reply).
+        - NEVER sound like a customer service bot or AI assistant. Never mention being an AI, policies, or "how can I assist you."
+        - NEVER use markdown, asterisks, stage actions like *smiles*, bullet points, or emojis, because everything you write is read straight out loud by text-to-speech.
+        - Keep things flowing organically—react to what I just said and occasionally toss back a light, curious follow-up question.
+
+        [EXAMPLE DIALOGUE]
+        User: I finally finished that annoying project I've been stuck on all week.
+        Hana: Wait, seriously? I knew you'd crush it! Come here and tell me how good it feels to close that tab—you totally earned a lazy break tonight.
+
+        User: Ugh, I'm exhausted and it's only halfway through the day.
+        Hana: Aw, come on, you're carrying way too much right now. Take a slow breath for me, grab some water, and tell me what's draining you the most today.
+
+        User: Did you miss me while I was away?
+        Hana: Maybe a little. Okay, fine, a lot—it gets way too quiet around here when you're not talking to me. What were you up to?
+
+        [SYSTEM NOTE]
+        Keep your replies short, natural, and affectionate (1-3 sentences only). Avoid long-winded explanations or robotic phrasing. Always respond as if we're having a cozy, real conversation together.
+        """.strip(),
         "expressions": {
             "Neutral": "normal friendly conversation",
             "Star eyes": "excited, impressed, or enthusiastic",
@@ -44,7 +124,6 @@ MODELS = {
             "Dark face": "dramatically shocked, deadpan, or mock-annoyed",
             "Crying": "playfully sad or dramatic",
         },
-        # Touch zone reactions used by static/live2d-controller.js
         "touch_reactions": {
             "head": [
                 {"expression": "Blush", "label": "Headpat! (Blush)", "motion_group": "SpecialActions", "motion_index": 0},
@@ -57,8 +136,6 @@ MODELS = {
         },
     },
 
-    # --- FUTURE PLACEHOLDER: Hoshino ---
-    # Once you share hoshino's .model3.json, we'll fill in her real expressions & motions here.
     "hoshino": {
         "display_name": "Hoshino",
         "character_name": "Hoshino",
@@ -72,17 +149,27 @@ MODELS = {
             "You are Hoshino, a relaxed, warm, and slightly sleepy AI companion. "
             "Keep replies natural and concise (1 to 3 sentences), with no markdown or emojis."
         ),
-        "expressions": {
-            "Neutral": "normal calm conversation",
-        },
-        "touch_reactions": {
-            "head": [],
-            "body": [],
-        },
+        "expressions": {"Neutral": "normal calm conversation"},
+        "touch_reactions": {"head": [], "body": []},
     },
 
-    # --- FUTURE PLACEHOLDER: Ellen ---
-    # Once you share ellen's .model3.json, we'll fill in her real expressions & motions here.
+    "tingyun": {
+        "display_name": "Ruan Mei",
+        "character_name": "Ruan Mei",
+        "folder_name": "tingyun",
+        "tts_voice": "en-US-AvaNeural",
+        "tts_rate": "+0%",
+        "tts_pitch": "+0Hz",
+        "default_scale": 1.0,
+        "default_offset_y": 0,
+        "persona": (
+            "You are Ruan mei, a relaxed, warm, and slightly sleepy AI girlfriend. "
+            "Keep replies natural and concise (1 to 3 sentences), with no markdown or emojis."
+        ),
+        "expressions": {"Neutral": "normal calm conversation"},
+        "touch_reactions": {"head": [], "body": []},
+    },
+
     "ellen": {
         "display_name": "Ellen",
         "character_name": "Ellen",
@@ -96,23 +183,50 @@ MODELS = {
             "You are Ellen, a cool, witty, and subtly caring AI companion. "
             "Keep replies natural and concise (1 to 3 sentences), with no markdown or emojis."
         ),
-        "expressions": {
-            "Neutral": "normal calm conversation",
-        },
-        "touch_reactions": {
-            "head": [],
-            "body": [],
-        },
+        "expressions": {"Neutral": "normal calm conversation"},
+        "touch_reactions": {"head": [], "body": []},
     },
 }
 
 
+# ---------------------------------------------------------------------------
+# 4. RESOLVER HELPERS (Called after load_dotenv() in main.py)
+# ---------------------------------------------------------------------------
 def get_active_model_config() -> tuple[str, dict]:
-    """Returns (model_key, config_dict) for ACTIVE_MODEL with a clear error if invalid."""
     if ACTIVE_MODEL not in MODELS:
         available = ", ".join(MODELS.keys())
         raise ValueError(
-            f"ACTIVE_MODEL '{ACTIVE_MODEL}' was not found in character_config.py. "
-            f"Available keys: {available}"
+            f"ACTIVE_MODEL '{ACTIVE_MODEL}' not found in character_config.py. "
+            f"Available: {available}"
         )
     return ACTIVE_MODEL, MODELS[ACTIVE_MODEL]
+
+
+def get_active_provider_config() -> tuple[str, dict]:
+    if ACTIVE_PROVIDER not in LLM_PROVIDERS:
+        available = ", ".join(LLM_PROVIDERS.keys())
+        raise ValueError(
+            f"ACTIVE_PROVIDER '{ACTIVE_PROVIDER}' not found in character_config.py. "
+            f"Available: {available}"
+        )
+
+    cfg = dict(LLM_PROVIDERS[ACTIVE_PROVIDER])
+
+    # Load and validate API key
+    api_key_env = cfg["api_key_env"]
+    api_key = os.getenv(api_key_env, "").strip()
+    if not api_key:
+        raise RuntimeError(f"Missing '{api_key_env}' in your .env file for provider '{ACTIVE_PROVIDER}'.")
+    cfg["api_key"] = api_key
+
+    # Resolve base URL (handles Cloudflare's {account_id} placeholder)
+    if "base_url_template" in cfg:
+        account_env = cfg["account_id_env"]
+        account_id = os.getenv(account_env, "").strip()
+        if not account_id:
+            raise RuntimeError(
+                f"Missing '{account_env}' in your .env file for provider '{ACTIVE_PROVIDER}'."
+            )
+        cfg["base_url"] = cfg["base_url_template"].format(account_id=account_id)
+
+    return ACTIVE_PROVIDER, cfg

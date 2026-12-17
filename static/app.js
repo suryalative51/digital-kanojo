@@ -275,14 +275,22 @@ function playBase64Audio(base64String) {
     currentAudio.onplay = () => {
       isSpeaking = true;
       voiceStatus.textContent = "Speaking...";
+      live2d.cancelExpressionReset();
     };
-    currentAudio.onended = () => stopCurrentAudio();
-    currentAudio.onerror = () => stopCurrentAudio();
+    currentAudio.onended = () => {
+      stopCurrentAudio();
+      live2d.scheduleExpressionReset(3000);
+    };
+    currentAudio.onerror = () => {
+      stopCurrentAudio();
+      live2d.scheduleExpressionReset(3000);
+    };
 
     currentAudio.play().catch((err) => {
       console.warn("[Autoplay Blocked]", err);
       isSpeaking = false;
       voiceStatus.textContent = "Audio Blocked";
+      live2d.scheduleExpressionReset(3000);
     });
   } catch (error) {
     console.error("[Audio Decode Error]", error);
@@ -345,7 +353,10 @@ async function sendMessageToBackend(messageText) {
     if (data.stale) return; // Ignored because user reset or imported mid-reply
 
     appendMessage(data.reply, "ai");
-    if (data.expression) live2d.setExpression(data.expression);
+    if (data.expression) {
+      const fallbackDelay = data.audio_base64 ? 0 : 3000;
+      live2d.setExpression(data.expression, fallbackDelay);
+    }
     if (data.audio_base64) playBase64Audio(data.audio_base64);
   } catch (error) {
     appendMessage("Error: " + error.message, "ai");

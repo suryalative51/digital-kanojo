@@ -1,12 +1,13 @@
 import asyncio
 import base64
 import json
-import os
 import re
+from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
 from typing import Literal
 import edge_tts
+import httpx
 import numpy as np
 from dotenv import load_dotenv
 from fastapi import FastAPI, HTTPException, WebSocket, WebSocketDisconnect
@@ -15,21 +16,18 @@ from fastapi.staticfiles import StaticFiles
 from google import genai
 from google.genai import types
 from pydantic import BaseModel, create_model
-from character_config import get_active_model_config
+
+from character_config import get_active_model_config, get_active_provider_config
 from stt_engine import SenseVoiceEngine
 
 # ---------------------------------------------------------------------------
-# 1. ENVIRONMENT & ACTIVE MODEL CONFIGURATION
+# 1. ENVIRONMENT & CONFIG LOADING
 # ---------------------------------------------------------------------------
 load_dotenv()
 
-API_KEY = os.getenv("GEMINI_API_KEY")
-if not API_KEY:
-    raise RuntimeError("GEMINI_API_KEY is missing! Please check your .env file.")
-
-GEMINI_MODEL = "gemini-3.5-flash-lite"
-
 ACTIVE_MODEL_KEY, MODEL_CFG = get_active_model_config()
+ACTIVE_PROVIDER_KEY, PROVIDER_CFG = get_active_provider_config()
+
 CHARACTER_NAME: str = MODEL_CFG.get("character_name", MODEL_CFG["display_name"])
 TTS_VOICE: str = MODEL_CFG.get("tts_voice", "en-US-AvaNeural")
 TTS_RATE: str = MODEL_CFG.get("tts_rate", "+5%")
@@ -38,7 +36,6 @@ TTS_PITCH: str = MODEL_CFG.get("tts_pitch", "+2Hz")
 MODELS_DIR = Path("static/models")
 MODELS_DIR.mkdir(parents=True, exist_ok=True)
 
-# Build expression list & system instruction dynamically from character_config.py
 EXPRESSION_MAP: dict[str, str] = MODEL_CFG.get("expressions") or {"Neutral": "normal conversation"}
 ALLOWED_EXPRESSIONS: list[str] = list(EXPRESSION_MAP.keys())
 if "Neutral" not in ALLOWED_EXPRESSIONS:
@@ -54,52 +51,267 @@ CHARACTER_PERSONA = (
     f"{expression_rules_text}"
 )
 
+# Extra JSON formatting instruction for OpenAI-compatible endpoints (Cloudflare, Groq, etc.)
+OPENAI_SYSTEM_PROMPT = (
+    f"{CHARACTER_PERSONA}\n\n"
+    "CRITICAL OUTPUT FORMAT:\n"
+    "Respond ONLY with a valid JSON object containing exactly these two keys:\n"
+    '{"reply": "your spoken dialogue here", "expression": "ExactExpressionName"}\n'
+    f"Allowed expression values: {', '.join(json.dumps(e) for e in ALLOWED_EXPRESSIONS)}.\n"
+    "Do not wrap the JSON in extra commentary or markdown."
+)
+
 
 # ---------------------------------------------------------------------------
-# 2. DYNAMIC STRUCTURED OUTPUT SCHEMA & GEMINI SESSION MANAGEMENT
+# 2. JSON PARSING & HISTORY HELPERS
 # ---------------------------------------------------------------------------
+THINK_TAG_RE = re.compile(r"<think>.*?</think>", re.DOTALL | re.IGNORECASE)
+CODE_FENCE_RE = re.compile(r"^```(?:json)?\s*|\s*```$", re.IGNORECASE)
+JSON_OBJECT_RE = re.compile(r"\{[\s\S]*\}")
+
+
+def sanitize_expression(expr_name: str | None) -> str:
+    if expr_name and expr_name in ALLOWED_EXPRESSIONS:
+        return expr_name
+    # Case-insensitive safety check
+    if expr_name:
+        lower_map = {e.lower(): e for e in ALLOWED_EXPRESSIONS}
+        if expr_name.strip().lower() in lower_map:
+            return lower_map[expr_name.strip().lower()]
+    return "Neutral"
+
+
+def parse_llm_json_reply(raw_text: str) -> tuple[str, str]:
+    """
+    Safely parses {"reply": "...", "expression": "..."} from any LLM.
+    Falls back cleanly to plain text + "Neutral" if a model ignores JSON formatting.
+    """
+    cleaned = THINK_TAG_RE.sub("", raw_text or "").strip()
+    cleaned = CODE_FENCE_RE.sub("", cleaned).strip()
+
+    for candidate in (cleaned,):
+        try:
+            data = json.loads(candidate)
+            if isinstance(data, dict) and "reply" in data:
+                return str(data["reply"]).strip(), sanitize_expression(str(data.get("expression", "Neutral")))
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    match = JSON_OBJECT_RE.search(cleaned)
+    if match:
+        try:
+            data = json.loads(match.group(0))
+            if isinstance(data, dict) and "reply" in data:
+                return str(data["reply"]).strip(), sanitize_expression(str(data.get("expression", "Neutral")))
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    # Fallback: treat raw text as spoken dialogue
+    return cleaned, "Neutral"
+
+
 def build_expression_literal(names: list[str]):
-    """Safely creates a typing.Literal from a dynamic list of expression names."""
     if len(names) == 1:
         return Literal[names[0]]
     return Literal.__getitem__(tuple(names))
 
 
 ExpressionLiteral = build_expression_literal(ALLOWED_EXPRESSIONS)
-
 ChatReplySchema = create_model(
     "ChatReplySchema",
     reply=(str, ...),
     expression=(ExpressionLiteral, "Neutral"),
 )
 
-client = genai.Client(api_key=API_KEY)
+
+def build_gemini_history_contents(messages: list[dict]) -> list[types.Content]:
+    contents: list[types.Content] = []
+    for item in messages:
+        role = item["role"]
+        if not contents and role != "user":
+            continue
+
+        if role == "user":
+            part_text = item["text"]
+        else:
+            part_text = json.dumps(
+                {"reply": item["text"], "expression": sanitize_expression(item.get("expression"))},
+                ensure_ascii=False,
+            )
+
+        if contents and contents[-1].role == role:
+            if role == "user":
+                prev_text = contents[-1].parts[0].text
+                contents[-1] = types.Content(
+                    role="user",
+                    parts=[types.Part.from_text(text=f"{prev_text}\n{part_text}")],
+                )
+            else:
+                prev_json = json.loads(contents[-1].parts[0].text)
+                prev_json["reply"] = f"{prev_json['reply']} {item['text']}".strip()
+                prev_json["expression"] = sanitize_expression(item.get("expression"))
+                contents[-1] = types.Content(
+                    role="model",
+                    parts=[types.Part.from_text(text=json.dumps(prev_json, ensure_ascii=False))],
+                )
+        else:
+            contents.append(types.Content(role=role, parts=[types.Part.from_text(text=part_text)]))
+
+    return contents
 
 
-def build_chat_session(history: list[types.Content] | None = None):
-    """Creates a fresh async Gemini chat session, optionally seeded with past history."""
-    return client.aio.chats.create(
-        model=GEMINI_MODEL,
-        config=types.GenerateContentConfig(
-            system_instruction=CHARACTER_PERSONA,
-            temperature=0.8,
-            response_mime_type="application/json",
-            response_schema=ChatReplySchema,
-        ),
-        history=history,
-    )
+def build_openai_messages(system_prompt: str, history: list[dict], user_text: str, max_messages: int) -> list[dict]:
+    """Converts conversation_history into OpenAI-style messages with a sliding window."""
+    recent = history[-max_messages:] if max_messages > 0 else history
+    messages = [{"role": "system", "content": system_prompt}]
+
+    for item in recent:
+        if item["role"] == "user":
+            messages.append({"role": "user", "content": item["text"]})
+        else:
+            content = json.dumps(
+                {"reply": item["text"], "expression": sanitize_expression(item.get("expression"))},
+                ensure_ascii=False,
+            )
+            messages.append({"role": "assistant", "content": content})
+
+    messages.append({"role": "user", "content": user_text})
+    return messages
 
 
-# Track chat history explicitly so Export, Import, and Reset stay 100% accurate
-chat_session = build_chat_session()
-conversation_history: list[dict] = []  # Each item: {"role": "user"|"model", "text": str, "expression": str|None}
-session_version: int = 0               # Incremented on Reset/Import to ignore stale in-flight replies
+# ---------------------------------------------------------------------------
+# 3. MODULAR LLM PROVIDER ADAPTERS
+# ---------------------------------------------------------------------------
+class GeminiProvider:
+    def __init__(self, cfg: dict):
+        self.model = cfg["model"]
+        self.temperature = float(cfg.get("temperature", 0.85))
+        self.client = genai.Client(api_key=cfg["api_key"])
+        self.chat_session = self._create_session(history=None)
+
+    def _create_session(self, history: list[types.Content] | None):
+        return self.client.aio.chats.create(
+            model=self.model,
+            config=types.GenerateContentConfig(
+                system_instruction=CHARACTER_PERSONA,
+                temperature=self.temperature,
+                response_mime_type="application/json",
+                response_schema=ChatReplySchema,
+            ),
+            history=history,
+        )
+
+    def reset(self, history_items: list[dict] | None = None) -> None:
+        gemini_history = build_gemini_history_contents(history_items) if history_items else None
+        self.chat_session = self._create_session(history=gemini_history if gemini_history else None)
+
+    async def generate(self, user_text: str, history_snapshot: list[dict]) -> tuple[str, str]:
+        active_chat = self.chat_session
+        response = await active_chat.send_message(user_text)
+
+        if response.parsed is not None:
+            return str(response.parsed.reply).strip(), sanitize_expression(str(response.parsed.expression))
+        return parse_llm_json_reply(response.text or "")
+
+    async def close(self) -> None:
+        pass
+
+
+class OpenAICompatibleProvider:
+    """Works with Cloudflare Workers AI (/ai/v1) and any OpenAI-compatible API."""
+
+    def __init__(self, cfg: dict):
+        self.model = cfg["model"]
+        self.base_url = cfg["base_url"].rstrip("/")
+        self.api_key = cfg["api_key"]
+        self.temperature = float(cfg.get("temperature", 0.85))
+        self.max_tokens = int(cfg.get("max_tokens", 260))
+        self.use_json_mode = bool(cfg.get("use_json_mode", True))
+        self.max_history_messages = int(cfg.get("max_history_messages", 24))
+        self.http_client = httpx.AsyncClient(timeout=45.0)
+
+    def reset(self, history_items: list[dict] | None = None) -> None:
+        # Stateless HTTP API: main.py's conversation_history is the single source of truth
+        pass
+
+    async def _post_completion(self, payload: dict) -> httpx.Response:
+        return await self.http_client.post(
+            f"{self.base_url}/chat/completions",
+            headers={
+                "Authorization": f"Bearer {self.api_key}",
+                "Content-Type": "application/json",
+            },
+            json=payload,
+        )
+
+    async def generate(self, user_text: str, history_snapshot: list[dict]) -> tuple[str, str]:
+        messages = build_openai_messages(
+            system_prompt=OPENAI_SYSTEM_PROMPT,
+            history=history_snapshot,
+            user_text=user_text,
+            max_messages=self.max_history_messages,
+        )
+
+        payload: dict = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": self.temperature,
+            "max_tokens": self.max_tokens,
+        }
+        if self.use_json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        resp = await self._post_completion(payload)
+
+        # Smart fallback: if a model rejects JSON Mode, retry once without response_format
+        if resp.status_code == 400 and "response_format" in payload:
+            err_lower = resp.text.lower()
+            if any(k in err_lower for k in ("json", "response_format", "unsupported", "couldn't be met")):
+                print(f"[LLM Warning] '{self.model}' rejected JSON Mode; retrying plain prompt.")
+                payload.pop("response_format", None)
+                resp = await self._post_completion(payload)
+
+        if resp.status_code >= 400:
+            raise RuntimeError(f"LLM API error {resp.status_code}: {resp.text[:300]}")
+
+        data = resp.json()
+        raw_content = data["choices"][0]["message"]["content"]
+        return parse_llm_json_reply(raw_content)
+
+    async def close(self) -> None:
+        await self.http_client.aclose()
+
+
+def create_llm_provider(cfg: dict):
+    provider_type = cfg.get("type")
+    if provider_type == "gemini":
+        return GeminiProvider(cfg)
+    if provider_type == "openai_compatible":
+        return OpenAICompatibleProvider(cfg)
+    raise ValueError(f"Unsupported provider type '{provider_type}' in character_config.py.")
+
+
+# ---------------------------------------------------------------------------
+# 4. APP INITIALIZATION & LIFESPAN
+# ---------------------------------------------------------------------------
+llm_provider = create_llm_provider(PROVIDER_CFG)
+conversation_history: list[dict] = []
+session_version: int = 0
 session_lock = asyncio.Lock()
 
-# Initialize modular SenseVoiceSmall INT8 + Silero VAD engine
 stt_engine = SenseVoiceEngine(models_dir="models/stt", num_threads=2)
 
-app = FastAPI(title="AI Companion API")
+
+@asynccontextmanager
+async def lifespan(_app: FastAPI):
+    print(f"[LLM] Active Provider : {ACTIVE_PROVIDER_KEY}")
+    print(f"[LLM] Active Model    : {PROVIDER_CFG['model']}")
+    print(f"[Live2D] Character    : {CHARACTER_NAME} ({ACTIVE_MODEL_KEY})")
+    yield
+    await llm_provider.close()
+
+
+app = FastAPI(title="AI Companion API", lifespan=lifespan)
 
 
 class ChatRequest(BaseModel):
@@ -111,18 +323,13 @@ class ImportChatRequest(BaseModel):
 
 
 # ---------------------------------------------------------------------------
-# 3. HELPER FUNCTIONS (MODEL RESOLVER, TTS, EXPORT/IMPORT PARSERS)
+# 5. MODEL RESOLVER, TTS & .TXT EXPORT/IMPORT HELPERS
 # ---------------------------------------------------------------------------
 def resolve_active_model_url() -> tuple[str | None, str | None]:
-    """
-    Finds the first '*.model3.json' inside static/models/<folder_name>/.
-    Returns (web_url, error_message).
-    """
     folder_name = MODEL_CFG["folder_name"]
     base_resolved = MODELS_DIR.resolve()
     target_dir = (MODELS_DIR / folder_name).resolve()
 
-    # Guard against accidental path traversal
     if base_resolved not in target_dir.parents and target_dir != base_resolved:
         return None, f"Invalid folder_name '{folder_name}' in character_config.py."
 
@@ -135,19 +342,16 @@ def resolve_active_model_url() -> tuple[str | None, str | None]:
     if not model_files:
         return None, f"No '.model3.json' file found inside 'static/models/{folder_name}/'."
 
-    # Convert Windows path separators cleanly to a web URL
     relative_path = model_files[0].resolve().relative_to(Path(".").resolve())
     return "/" + relative_path.as_posix(), None
 
 
 def clean_text_for_tts(text: str) -> str:
-    """Strips markdown symbols so TTS never reads punctuation aloud."""
     cleaned = re.sub(r"[*_#`~]", "", text)
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
 async def generate_speech_base64(text: str) -> str | None:
-    """Synthesizes speech directly in RAM and returns a Base64 MP3 string."""
     speakable_text = clean_text_for_tts(text)
     if not speakable_text:
         return None
@@ -159,59 +363,36 @@ async def generate_speech_base64(text: str) -> str | None:
             rate=TTS_RATE,
             pitch=TTS_PITCH,
         )
-
         audio_buffer = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 audio_buffer.extend(chunk["data"])
-
-        if not audio_buffer:
-            return None
-
-        return base64.b64encode(audio_buffer).decode("utf-8")
-
+        return base64.b64encode(audio_buffer).decode("utf-8") if audio_buffer else None
     except Exception as tts_error:
         print(f"[TTS Warning] Failed to synthesize audio: {tts_error}")
         return None
 
 
-def extract_structured_reply(response) -> tuple[str, str]:
-    """Safely extracts (reply_text, expression_name) from Gemini's response."""
-    if response.parsed is not None:
-        reply_text = response.parsed.reply
-        expr_name = str(response.parsed.expression)
-    else:
-        data = json.loads(response.text)
-        reply_text = str(data.get("reply", ""))
-        expr_name = str(data.get("expression", "Neutral"))
-
-    if expr_name not in ALLOWED_EXPRESSIONS:
-        expr_name = "Neutral"
-    return reply_text, expr_name
-
-
 def format_history_as_txt(history: list[dict]) -> str:
-    """Exports conversation history into a clean, human-readable .txt format."""
     timestamp = datetime.now().strftime("%Y-%m-%d %H:%M:%S")
     lines = [
         "=== AI COMPANION CHAT EXPORT v1 ===",
         f"Character: {CHARACTER_NAME}",
         f"Model: {ACTIVE_MODEL_KEY}",
+        f"LLM: {ACTIVE_PROVIDER_KEY} ({PROVIDER_CFG['model']})",
         f"Exported: {timestamp}",
         "# Keep the '>>>' marker lines intact if you want to import this chat later.",
         "",
     ]
-
     for item in history:
         if item["role"] == "user":
             lines.append(">>> USER")
             lines.append(item["text"])
         else:
-            expr = item.get("expression") or "Neutral"
+            expr = sanitize_expression(item.get("expression"))
             lines.append(f">>> ASSISTANT [expression: {expr}]")
             lines.append(item["text"])
         lines.append("")
-
     return "\n".join(lines).strip() + "\n"
 
 
@@ -219,7 +400,6 @@ MARKER_REGEX = re.compile(r"^>>> (USER|ASSISTANT)(?:\s+\[expression:\s*(.*?)\])?
 
 
 def parse_history_from_txt(raw_text: str) -> list[dict]:
-    """Parses an exported .txt chat log back into structured message items."""
     parsed: list[dict] = []
     current_role: str | None = None
     current_expr: str | None = None
@@ -231,9 +411,7 @@ def parse_history_from_txt(raw_text: str) -> list[dict]:
         text = "\n".join(buffer).strip()
         if not text:
             return
-        expr = current_expr
-        if current_role == "model":
-            expr = expr if (expr in ALLOWED_EXPRESSIONS) else "Neutral"
+        expr = sanitize_expression(current_expr) if current_role == "model" else None
         parsed.append({"role": current_role, "text": text, "expression": expr})
 
     for line in raw_text.splitlines():
@@ -251,59 +429,11 @@ def parse_history_from_txt(raw_text: str) -> list[dict]:
     return parsed
 
 
-def build_gemini_history_contents(messages: list[dict]) -> list[types.Content]:
-    """
-    Converts parsed chat messages into alternating Gemini Content objects.
-    Serializes model turns as JSON matching ChatReplySchema so Gemini stays consistent.
-    """
-    contents: list[types.Content] = []
-    for item in messages:
-        role = item["role"]
-        # Gemini conversations should start with a user turn
-        if not contents and role != "user":
-            continue
-
-        if role == "user":
-            part_text = item["text"]
-        else:
-            part_text = json.dumps(
-                {"reply": item["text"], "expression": item.get("expression") or "Neutral"},
-                ensure_ascii=False,
-            )
-
-        # Merge consecutive same-role entries so Gemini never rejects history ordering
-        if contents and contents[-1].role == role:
-            if role == "user":
-                prev_text = contents[-1].parts[0].text
-                contents[-1] = types.Content(
-                    role="user",
-                    parts=[types.Part.from_text(text=f"{prev_text}\n{part_text}")],
-                )
-            else:
-                prev_json = json.loads(contents[-1].parts[0].text)
-                prev_json["reply"] = f"{prev_json['reply']} {item['text']}".strip()
-                prev_json["expression"] = item.get("expression") or "Neutral"
-                contents[-1] = types.Content(
-                    role="model",
-                    parts=[types.Part.from_text(text=json.dumps(prev_json, ensure_ascii=False))],
-                )
-        else:
-            contents.append(
-                types.Content(
-                    role=role,
-                    parts=[types.Part.from_text(text=part_text)],
-                )
-            )
-
-    return contents
-
-
 # ---------------------------------------------------------------------------
-# 4. API & WEBSOCKET ENDPOINTS
+# 6. API & WEBSOCKET ENDPOINTS
 # ---------------------------------------------------------------------------
 @app.get("/api/active-model")
 def get_active_model_info():
-    """Returns metadata for the model currently selected in character_config.py."""
     model_url, error_msg = resolve_active_model_url()
     return {
         "model_key": ACTIVE_MODEL_KEY,
@@ -315,26 +445,25 @@ def get_active_model_info():
         "default_offset_y": MODEL_CFG.get("default_offset_y", 0),
         "expressions": ALLOWED_EXPRESSIONS,
         "touch_reactions": MODEL_CFG.get("touch_reactions", {"head": [], "body": []}),
+        "llm_provider": ACTIVE_PROVIDER_KEY,
+        "llm_model": PROVIDER_CFG["model"],
         "error": error_msg,
     }
 
 
 @app.post("/api/chat")
 async def chat(request: ChatRequest):
-    """Handles typed text messages and SenseVoice transcribed speech."""
     user_text = request.message.strip()
     if not user_text:
         raise HTTPException(status_code=400, detail="Message cannot be empty.")
 
-    # Snapshot current session so a Reset mid-reply won't corrupt the new chat
-    active_session = chat_session
-    start_version = session_version
+    async with session_lock:
+        start_version = session_version
+        history_snapshot = list(conversation_history)
 
     try:
-        response = await active_session.send_message(user_text)
-        reply_text, expr_name = extract_structured_reply(response)
+        reply_text, expr_name = await llm_provider.generate(user_text, history_snapshot)
 
-        # Save turn only if user didn't reset/import while waiting for Gemini
         async with session_lock:
             if session_version == start_version:
                 conversation_history.append({"role": "user", "text": user_text, "expression": None})
@@ -350,24 +479,22 @@ async def chat(request: ChatRequest):
         }
 
     except Exception as e:
-        print(f"[Chat Error] {e}")
-        raise HTTPException(status_code=500, detail="Failed to process chat request.")
+        print(f"[Chat Error | {ACTIVE_PROVIDER_KEY}] {e}")
+        raise HTTPException(status_code=500, detail=f"{ACTIVE_PROVIDER_KEY} chat error: {e}")
 
 
 @app.post("/api/chat/reset")
 async def reset_chat():
-    """Clears current chat memory and starts a fresh Gemini session."""
-    global chat_session, conversation_history, session_version
+    global conversation_history, session_version
     async with session_lock:
         session_version += 1
         conversation_history = []
-        chat_session = build_chat_session()
+        llm_provider.reset(None)
     return {"status": "ok"}
 
 
 @app.get("/api/chat/export")
 async def export_chat():
-    """Exports the current conversation session as a downloadable .txt file."""
     async with session_lock:
         snapshot = list(conversation_history)
 
@@ -384,8 +511,7 @@ async def export_chat():
 
 @app.post("/api/chat/import")
 async def import_chat(request: ImportChatRequest):
-    """Restores a previously exported .txt chat file into Gemini memory and UI."""
-    global chat_session, conversation_history, session_version
+    global conversation_history, session_version
 
     parsed_messages = parse_history_from_txt(request.content)
     if not parsed_messages:
@@ -394,12 +520,10 @@ async def import_chat(request: ImportChatRequest):
             detail="No valid messages found. Please select a .txt file exported from this app.",
         )
 
-    gemini_history = build_gemini_history_contents(parsed_messages)
-
     async with session_lock:
         session_version += 1
         conversation_history = parsed_messages
-        chat_session = build_chat_session(history=gemini_history if gemini_history else None)
+        llm_provider.reset(parsed_messages)
 
     return {
         "status": "ok",
@@ -410,7 +534,6 @@ async def import_chat(request: ImportChatRequest):
 
 @app.websocket("/ws/stt")
 async def websocket_stt(websocket: WebSocket):
-    """Universal Speech-to-Text WebSocket (SenseVoiceSmall INT8 + Silero VAD)."""
     await websocket.accept()
     vad = stt_engine.create_vad()
 
@@ -419,7 +542,6 @@ async def websocket_stt(websocket: WebSocket):
             segment = vad.front
             samples = list(segment.samples)
             vad.pop()
-
             transcript = await asyncio.to_thread(stt_engine.transcribe_samples, samples)
             if transcript:
                 await websocket.send_json({"type": "final", "text": transcript})
@@ -427,26 +549,20 @@ async def websocket_stt(websocket: WebSocket):
     try:
         while True:
             message = await websocket.receive()
-
             if "bytes" in message and message["bytes"] is not None:
                 pcm_chunk = np.frombuffer(message["bytes"], dtype=np.float32)
                 if pcm_chunk.size > 0:
                     vad.accept_waveform(pcm_chunk)
                     await process_vad_segments()
-
             elif "text" in message and message["text"] == "flush":
                 vad.flush()
                 await process_vad_segments()
-
     except WebSocketDisconnect:
         pass
     except Exception as ws_err:
         print(f"[STT WebSocket Error] {ws_err}")
 
 
-# ---------------------------------------------------------------------------
-# 5. STATIC FRONTEND SERVING
-# ---------------------------------------------------------------------------
 app.mount("/static", StaticFiles(directory="static"), name="static")
 
 

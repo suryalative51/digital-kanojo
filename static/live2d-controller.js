@@ -177,6 +177,22 @@ class Live2DController {
     }
   }
 
+  scheduleExpressionReset(delayMs = 3000) {
+    if (!this.model || this.activeExpression === "Neutral") return;
+    this.cancelExpressionReset();
+
+    this.expressionResetTimer = setTimeout(() => {
+      this.setExpression("Neutral");
+    }, delayMs);
+  }
+
+  cancelExpressionReset() {
+    if (this.expressionResetTimer) {
+      clearTimeout(this.expressionResetTimer);
+      this.expressionResetTimer = null;
+    }
+  }
+
   playMotion(motionGroup, index = 0) {
     if (!this.model || !motionGroup) return;
     const motionGroups = this.model.internalModel?.settings?.motions || {};
