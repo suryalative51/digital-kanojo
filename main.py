@@ -17,8 +17,14 @@ from google import genai
 from google.genai import types
 from pydantic import BaseModel, create_model
 
-from character_config import get_active_model_config, get_active_provider_config
+from character_config import (
+    ACTIVE_TTS_LANGUAGE,
+    TTS_PRESETS,
+    get_active_model_config,
+    get_active_provider_config,
+)
 from stt_engine import SenseVoiceEngine
+from voice_fx import VoiceFXProcessor
 
 # ---------------------------------------------------------------------------
 # 1. ENVIRONMENT & CONFIG LOADING
@@ -45,21 +51,29 @@ expression_rules_text = "\n".join(
     f'- "{name}" when {desc}' for name, desc in EXPRESSION_MAP.items()
 )
 
-CHARACTER_PERSONA = (
-    f"{MODEL_CFG['persona'].strip()}\n\n"
-    "For every reply, choose the single facial expression that best fits your tone:\n"
-    f"{expression_rules_text}"
-)
+if ACTIVE_TTS_LANGUAGE not in TTS_PRESETS:
+    raise ValueError(f"ACTIVE_TTS_LANGUAGE '{ACTIVE_TTS_LANGUAGE}' not found in TTS_PRESETS.")
 
-# Extra JSON formatting instruction for OpenAI-compatible endpoints (Cloudflare, Groq, etc.)
-OPENAI_SYSTEM_PROMPT = (
-    f"{CHARACTER_PERSONA}\n\n"
-    "CRITICAL OUTPUT FORMAT:\n"
-    "Respond ONLY with a valid JSON object containing exactly these two keys:\n"
-    '{"reply": "your spoken dialogue here", "expression": "ExactExpressionName"}\n'
-    f"Allowed expression values: {', '.join(json.dumps(e) for e in ALLOWED_EXPRESSIONS)}.\n"
-    "Do not wrap the JSON in extra commentary or markdown."
-)
+active_tts_lang: str = ACTIVE_TTS_LANGUAGE
+
+
+def build_system_prompts(lang_key: str) -> tuple[str, str]:
+    lang_note = TTS_PRESETS[lang_key].get("language_instruction", "").strip()
+    base_persona = (
+        f"{MODEL_CFG['persona'].strip()}\n\n"
+        + (f"{lang_note}\n\n" if lang_note else "")
+        + "For every reply, choose the single facial expression that best fits your tone:\n"
+        + f"{expression_rules_text}"
+    )
+    openai_prompt = (
+        f"{base_persona}\n\n"
+        "CRITICAL OUTPUT FORMAT:\n"
+        "Respond ONLY with a valid JSON object containing exactly these two keys:\n"
+        '{"reply": "your spoken dialogue here", "expression": "ExactExpressionName"}\n'
+        f"Allowed expression values: {', '.join(json.dumps(e) for e in ALLOWED_EXPRESSIONS)}.\n"
+        "Do not wrap the JSON in extra commentary or markdown."
+    )
+    return base_persona, openai_prompt
 
 
 # ---------------------------------------------------------------------------
@@ -183,9 +197,10 @@ def build_openai_messages(system_prompt: str, history: list[dict], user_text: st
 # 3. MODULAR LLM PROVIDER ADAPTERS
 # ---------------------------------------------------------------------------
 class GeminiProvider:
-    def __init__(self, cfg: dict):
+    def __init__(self, cfg: dict, system_prompt: str):
         self.model = cfg["model"]
         self.temperature = float(cfg.get("temperature", 0.85))
+        self.system_prompt = system_prompt
         self.client = genai.Client(api_key=cfg["api_key"])
         self.chat_session = self._create_session(history=None)
 
@@ -193,7 +208,7 @@ class GeminiProvider:
         return self.client.aio.chats.create(
             model=self.model,
             config=types.GenerateContentConfig(
-                system_instruction=CHARACTER_PERSONA,
+                system_instruction=self.system_prompt,
                 temperature=self.temperature,
                 response_mime_type="application/json",
                 response_schema=ChatReplySchema,
@@ -201,14 +216,15 @@ class GeminiProvider:
             history=history,
         )
 
-    def reset(self, history_items: list[dict] | None = None) -> None:
+    def reset(self, history_items: list[dict] | None = None, system_prompt: str | None = None) -> None:
+        if system_prompt is not None:
+            self.system_prompt = system_prompt
         gemini_history = build_gemini_history_contents(history_items) if history_items else None
         self.chat_session = self._create_session(history=gemini_history if gemini_history else None)
 
-    async def generate(self, user_text: str, history_snapshot: list[dict]) -> tuple[str, str]:
+    async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str]:
         active_chat = self.chat_session
         response = await active_chat.send_message(user_text)
-
         if response.parsed is not None:
             return str(response.parsed.reply).strip(), sanitize_expression(str(response.parsed.expression))
         return parse_llm_json_reply(response.text or "")
@@ -230,7 +246,7 @@ class OpenAICompatibleProvider:
         self.max_history_messages = int(cfg.get("max_history_messages", 24))
         self.http_client = httpx.AsyncClient(timeout=45.0)
 
-    def reset(self, history_items: list[dict] | None = None) -> None:
+    def reset(self, history_items: list[dict] | None = None, system_prompt: str | None = None) -> None:
         # Stateless HTTP API: main.py's conversation_history is the single source of truth
         pass
 
@@ -244,9 +260,9 @@ class OpenAICompatibleProvider:
             json=payload,
         )
 
-    async def generate(self, user_text: str, history_snapshot: list[dict]) -> tuple[str, str]:
+    async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str]:
         messages = build_openai_messages(
-            system_prompt=OPENAI_SYSTEM_PROMPT,
+            system_prompt=system_prompt,
             history=history_snapshot,
             user_text=user_text,
             max_messages=self.max_history_messages,
@@ -282,24 +298,25 @@ class OpenAICompatibleProvider:
         await self.http_client.aclose()
 
 
-def create_llm_provider(cfg: dict):
+def create_llm_provider(cfg: dict, system_prompt: str):
     provider_type = cfg.get("type")
     if provider_type == "gemini":
-        return GeminiProvider(cfg)
+        return GeminiProvider(cfg, system_prompt)
     if provider_type == "openai_compatible":
         return OpenAICompatibleProvider(cfg)
     raise ValueError(f"Unsupported provider type '{provider_type}' in character_config.py.")
 
-
 # ---------------------------------------------------------------------------
 # 4. APP INITIALIZATION & LIFESPAN
 # ---------------------------------------------------------------------------
-llm_provider = create_llm_provider(PROVIDER_CFG)
+_init_char_prompt, _ = build_system_prompts(active_tts_lang)
+llm_provider = create_llm_provider(PROVIDER_CFG, _init_char_prompt)
 conversation_history: list[dict] = []
 session_version: int = 0
 session_lock = asyncio.Lock()
 
 stt_engine = SenseVoiceEngine(models_dir="models/stt", num_threads=2)
+voice_fx = VoiceFXProcessor()
 
 
 @asynccontextmanager
@@ -351,26 +368,33 @@ def clean_text_for_tts(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
-async def generate_speech_base64(text: str) -> str | None:
+async def generate_speech_base64(text: str, lang_key: str) -> tuple[str | None, str]:
     speakable_text = clean_text_for_tts(text)
     if not speakable_text:
-        return None
+        return None, "audio/mp3"
 
+    preset = TTS_PRESETS[lang_key]
     try:
         communicate = edge_tts.Communicate(
             text=speakable_text,
-            voice=TTS_VOICE,
-            rate=TTS_RATE,
-            pitch=TTS_PITCH,
+            voice=preset["tts_voice"],
+            rate=preset["tts_rate"],
+            pitch=preset["tts_pitch"],
         )
         audio_buffer = bytearray()
         async for chunk in communicate.stream():
             if chunk["type"] == "audio":
                 audio_buffer.extend(chunk["data"])
-        return base64.b64encode(audio_buffer).decode("utf-8") if audio_buffer else None
+
+        if not audio_buffer:
+            return None, "audio/mp3"
+
+        processed_bytes, mime_type = await voice_fx.process(bytes(audio_buffer), preset["fx"])
+        return base64.b64encode(processed_bytes).decode("utf-8"), mime_type
+
     except Exception as tts_error:
         print(f"[TTS Warning] Failed to synthesize audio: {tts_error}")
-        return None
+        return None, "audio/mp3"
 
 
 def format_history_as_txt(history: list[dict]) -> str:
@@ -448,6 +472,11 @@ def get_active_model_info():
         "llm_provider": ACTIVE_PROVIDER_KEY,
         "llm_model": PROVIDER_CFG["model"],
         "error": error_msg,
+        "tts_language": active_tts_lang,
+        "tts_languages": [
+            {"key": k, "label": v["label"], "voice": v["tts_voice"]}
+            for k, v in TTS_PRESETS.items()
+        ],
     }
 
 
@@ -460,9 +489,11 @@ async def chat(request: ChatRequest):
     async with session_lock:
         start_version = session_version
         history_snapshot = list(conversation_history)
+        active_lang = active_tts_lang
+        _, openai_prompt = build_system_prompts(active_lang)
 
     try:
-        reply_text, expr_name = await llm_provider.generate(user_text, history_snapshot)
+        reply_text, expr_name = await llm_provider.generate(user_text, history_snapshot, openai_prompt)
 
         async with session_lock:
             if session_version == start_version:
@@ -471,7 +502,7 @@ async def chat(request: ChatRequest):
             else:
                 return {"stale": True}
 
-        audio_base64 = await generate_speech_base64(reply_text)
+        audio_base64, audio_mime = await generate_speech_base64(reply_text, active_lang)
         return {
             "reply": reply_text,
             "expression": expr_name,
@@ -491,6 +522,33 @@ async def reset_chat():
         conversation_history = []
         llm_provider.reset(None)
     return {"status": "ok"}
+
+class TtsLanguageRequest(BaseModel):
+    language: str
+
+
+@app.post("/api/tts-language")
+async def set_tts_language(request: TtsLanguageRequest):
+    global active_tts_lang
+    lang_key = request.language.strip().lower()
+    if lang_key not in TTS_PRESETS:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported language '{lang_key}'. Available: {', '.join(TTS_PRESETS.keys())}",
+        )
+
+    async with session_lock:
+        active_tts_lang = lang_key
+        char_prompt, _ = build_system_prompts(lang_key)
+        llm_provider.reset(list(conversation_history), system_prompt=char_prompt)
+
+    preset = TTS_PRESETS[lang_key]
+    print(f"[TTS] Switched language -> {preset['label']} ({preset['tts_voice']})")
+    return {
+        "language": lang_key,
+        "label": preset["label"],
+        "voice": preset["tts_voice"],
+    }
 
 
 @app.get("/api/chat/export")

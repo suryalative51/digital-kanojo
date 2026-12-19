@@ -14,6 +14,60 @@ import os
 # ---------------------------------------------------------------------------
 ACTIVE_PROVIDER = "cloudflare"   # Options: "gemini", "cloudflare"
 ACTIVE_MODEL = "march7"      # Options: keys inside MODELS below
+ACTIVE_TTS_LANGUAGE = "ja"   # Default on startup: "ja" (Japanese) or "en" (English)
+
+# ---------------------------------------------------------------------------
+# TTS LANGUAGE PRESETS (Edge-TTS voice + lightweight EQ/dynamics)
+# ---------------------------------------------------------------------------
+TTS_PRESETS = {
+    "ja": {
+        "label": "Japanese",
+        "tts_voice": "ja-JP-NanamiNeural",
+        "tts_rate": "+8%",
+        "tts_pitch": "+32Hz",
+        "language_instruction": (
+            "IMPORTANT: Always write your reply in natural spoken Japanese "
+            "(hiragana, katakana, and kanji only; no romaji or English translations)."
+        ),
+        "fx": {
+            "enabled": True,
+            "highpass_hz": 95,
+            "mud_cut_db": -0.5,
+            "presence_db": 0.9,
+            "presence_hz": 2600,
+            "air_db": 1.4,
+            "air_hz": 8500,
+            "lowpass_hz": 11500,
+            "compress": True,
+            "comp_threshold_db": -17.0,
+            "comp_ratio": 2.0,
+            "target_rms_db": -17.0,
+        },
+    },
+    "en": {
+        "label": "English",
+        "tts_voice": "en-US-AvaNeural",
+        "tts_rate": "+4%",
+        "tts_pitch": "+10Hz",     # Gentle neural lift: bright & cute, zero echo/robotic edge
+        "language_instruction": (
+            "IMPORTANT: Always write your reply in natural spoken English."
+        ),
+        "fx": {
+            "enabled": True,      # Flip to False for 100% untouched raw Edge-TTS
+            "highpass_hz": 85,
+            "mud_cut_db": -0.3,
+            "presence_db": 0.4,
+            "presence_hz": 2800,
+            "air_db": 0.6,
+            "air_hz": 9000,
+            "lowpass_hz": 11800,
+            "compress": True,
+            "comp_threshold_db": -18.0,
+            "comp_ratio": 1.6,
+            "target_rms_db": -17.0,
+        },
+    },
+}
 
 
 # ---------------------------------------------------------------------------

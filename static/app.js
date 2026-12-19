@@ -28,6 +28,8 @@ const importChatInput = document.getElementById("import-chat-input");
 const resetChatBtn = document.getElementById("reset-chat-btn");
 const themeToggleBtn = document.getElementById("theme-toggle-btn");
 const themeToggleLabel = document.getElementById("theme-toggle-label");
+const ttsLangToggleBtn = document.getElementById("tts-lang-toggle-btn");
+const ttsLangToggleLabel = document.getElementById("tts-lang-toggle-label");
 
 // Compact Stage Popovers
 const expToggleBtn = document.getElementById("exp-toggle-btn");
@@ -51,6 +53,9 @@ const mobileMicMeterFill = document.getElementById("mobile-mic-meter-fill");
 // 2. APPLICATION STATE
 // ---------------------------------------------------------------------------
 let activeCharacterName = "Hana";
+let activeTtsLang = "ja";
+let ttsLanguageKeys = ["ja", "en"];
+let ttsLanguageLabels = { ja: "Japanese", en: "English" };
 let isProcessing = false;
 let isRecording = false;
 let isSpeaking = false;
@@ -82,6 +87,34 @@ applyTheme(localStorage.getItem(THEME_STORAGE_KEY) === "1");
 themeToggleBtn.addEventListener("click", () => {
   const nextIsDark = !document.body.classList.contains("dark-mode");
   applyTheme(nextIsDark);
+});
+
+function updateTtsLangButton(langKey) {
+  activeTtsLang = langKey;
+  const label = ttsLanguageLabels[langKey] || langKey.toUpperCase();
+  ttsLangToggleLabel.textContent = `Voice: ${label}`;
+}
+
+ttsLangToggleBtn.addEventListener("click", async () => {
+  if (isProcessing) return;
+  const idx = ttsLanguageKeys.indexOf(activeTtsLang);
+  const nextLang = ttsLanguageKeys[(idx + 1) % ttsLanguageKeys.length];
+
+  try {
+    const res = await fetch("/api/tts-language", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ language: nextLang }),
+    });
+    const data = await res.json();
+    if (!res.ok)
+      throw new Error(data.detail || "Failed to switch voice language.");
+
+    updateTtsLangButton(data.language);
+    live2d.showReactionBadge(`Voice: ${data.label}`);
+  } catch (err) {
+    alert("Language switch failed: " + err.message);
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -315,6 +348,16 @@ const live2d = new Live2DController({
   bgFileInputEl: document.getElementById("bg-file-input"),
   getSpeechAmplitude: getLiveSpeechAmplitude,
   onModelInfoLoaded: (info) => {
+    if (Array.isArray(info.tts_languages) && info.tts_languages.length > 0) {
+      ttsLanguageKeys = info.tts_languages.map((item) => item.key);
+      ttsLanguageLabels = Object.fromEntries(
+        info.tts_languages.map((item) => [item.key, item.label])
+      );
+    }
+    if (info.tts_language) {
+      updateTtsLangButton(info.tts_language);
+    }
+
     if (info.character_name) {
       activeCharacterName = info.character_name;
       characterTitle.textContent = info.character_name;
