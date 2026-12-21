@@ -412,12 +412,7 @@ live2d.init();
 // ---------------------------------------------------------------------------
 async function sendMessageToBackend(messageText) {
   const trimmed = messageText.trim();
-  if (
-    !trimmed ||
-    isProcessing ||
-    isChangingTtsLang ||
-    isSessionMutationPending
-  )
+  if (!trimmed || isProcessing || isChangingTtsLang || isSessionMutationPending)
     return;
   const requestVersion = ++chatRequestVersion;
 
@@ -428,6 +423,7 @@ async function sendMessageToBackend(messageText) {
   }
   stopCurrentAudio();
   appendMessage(trimmed, "user");
+  if (window.updateCallSubtitle) window.updateCallSubtitle(trimmed, "user");
   userInput.value = "";
   setUIState(true, "Thinking...");
 
@@ -445,16 +441,13 @@ async function sendMessageToBackend(messageText) {
     appendMessage(data.reply, "ai");
 
     if (window.updateCallSubtitle)
-      window.updateCallSubtitle(trimmed, "user");
-    if (window.updateCallSubtitle)
       window.updateCallSubtitle(data.reply, "assistant");
 
     if (data.expression) {
       const fallbackDelay = data.audio_base64 ? 0 : 3000;
       live2d.setExpression(data.expression, fallbackDelay);
     }
-    if (data.audio_base64)
-      playBase64Audio(data.audio_base64, data.audio_mime);
+    if (data.audio_base64) playBase64Audio(data.audio_base64, data.audio_mime);
   } catch (error) {
     appendMessage("Error: " + error.message, "ai");
   } finally {
@@ -690,7 +683,9 @@ async function startMicStream() {
     stopCurrentAudio();
 
     const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    const socket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/stt`);
+    const socket = new WebSocket(
+      `${wsProtocol}//${window.location.host}/ws/stt`
+    );
     sttSocket = socket;
     socket.binaryType = "arraybuffer";
 
@@ -718,11 +713,15 @@ async function startMicStream() {
       };
       socket.onerror = () => {
         if (socketOpened) stopMicStream(false);
-        else reject(new Error("Speech recognition WebSocket failed to connect."));
+        else
+          reject(new Error("Speech recognition WebSocket failed to connect."));
       };
       socket.onclose = () => {
         if (socketOpened) stopMicStream(false);
-        else reject(new Error("Speech recognition WebSocket closed before connecting."));
+        else
+          reject(
+            new Error("Speech recognition WebSocket closed before connecting.")
+          );
       };
     });
 
@@ -735,7 +734,9 @@ async function startMicStream() {
       },
     });
     if (sttSocket !== socket || socket.readyState !== WebSocket.OPEN) {
-      throw new Error("Speech recognition connection closed during microphone setup.");
+      throw new Error(
+        "Speech recognition connection closed during microphone setup."
+      );
     }
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;

@@ -1373,7 +1373,9 @@ body[data-time="late_night"] .aero-time-wash {
    ========================================================================== */
 body.call-mode #chat-pane,
 body.call-mode #mobile-voice-dock,
-body.call-mode #left-sidebar {
+body.call-mode #left-sidebar,
+body.call-mode #sidebar-backdrop,
+body.call-mode #sidebar-toggle-btn {
   display: none !important;
 }
 

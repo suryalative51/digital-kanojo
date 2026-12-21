@@ -264,11 +264,17 @@
   const callEndBtn = document.getElementById("call-end-btn");
   const callExitTopBtn = document.getElementById("call-exit-top-btn");
   const leftSidebar = document.getElementById("left-sidebar");
+  const sidebarBackdrop = document.getElementById("sidebar-backdrop");
+  const sidebarToggleBtn = document.getElementById("sidebar-toggle-btn");
 
   const voiceStatusEl =
     typeof voiceStatus !== "undefined" && voiceStatus
       ? voiceStatus
       : document.getElementById("voice-status");
+  const statusEl =
+    typeof statusText !== "undefined" && statusText
+      ? statusText
+      : document.getElementById("status");
 
   let callActive = false;
   let subtitlesVisible = true;
@@ -298,16 +304,36 @@
   window.updateCallSubtitle = updateCallSubtitle;
 
   function getCurrentVoiceState() {
-    const label = (voiceStatusEl?.textContent || "Ready").trim();
-    const lower = label.toLowerCase();
+    const voiceLabel = (voiceStatusEl?.textContent || "").trim();
+    const appLabel = (statusEl?.textContent || "").trim();
+    const voiceLower = voiceLabel.toLowerCase();
+    const appLower = appLabel.toLowerCase();
+
     const speaking =
       (typeof isSpeaking !== "undefined" && isSpeaking) ||
-      lower.includes("speaking");
-    const listening = lower.includes("listen") || lower.includes("record");
+      voiceLower.includes("speaking");
+    const listening =
+      (typeof isRecording !== "undefined" && isRecording) ||
+      appLower.includes("listen") ||
+      voiceLower.includes("listen") ||
+      voiceLower.includes("record");
     const thinking =
       (typeof isProcessing !== "undefined" && isProcessing) ||
-      lower.includes("think") ||
-      lower.includes("process");
+      appLower.includes("think") ||
+      voiceLower.includes("think") ||
+      voiceLower.includes("process");
+
+    let label = voiceLabel || appLabel || "Ready";
+    if (speaking) {
+      label = voiceLower.includes("speaking") ? voiceLabel : "Speaking...";
+    } else if (listening) {
+      label = appLower.includes("listen") ? appLabel : "Listening...";
+    } else if (thinking) {
+      label = appLower.includes("think") ? appLabel : "Thinking...";
+    } else if (voiceLower.includes("error") || voiceLower.includes("blocked")) {
+      label = voiceLabel;
+    }
+
     return { label, speaking, listening, thinking };
   }
 
@@ -485,9 +511,15 @@
     if (callActive) return;
     callActive = true;
 
-    // Close sidebar cleanly so exiting returns to an uncluttered screen
+    // Close sidebar & backdrop cleanly so Call Mode stays interactive and exit is uncluttered
     if (leftSidebar) {
       leftSidebar.classList.remove("open", "active");
+    }
+    if (sidebarBackdrop) {
+      sidebarBackdrop.classList.add("hidden");
+    }
+    if (sidebarToggleBtn) {
+      sidebarToggleBtn.setAttribute("aria-expanded", "false");
     }
 
     if (callCharName) {
@@ -557,13 +589,15 @@
     });
   }
 
-  if (voiceStatusEl && "MutationObserver" in window) {
+  if ("MutationObserver" in window && (voiceStatusEl || statusEl)) {
     const statusObserver = new MutationObserver(syncCallStatusUI);
-    statusObserver.observe(voiceStatusEl, {
+    const observerOpts = {
       childList: true,
       characterData: true,
       subtree: true,
-    });
+    };
+    if (voiceStatusEl) statusObserver.observe(voiceStatusEl, observerOpts);
+    if (statusEl) statusObserver.observe(statusEl, observerOpts);
   }
 
   window.addEventListener("resize", () => {
