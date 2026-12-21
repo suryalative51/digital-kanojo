@@ -57,8 +57,11 @@ let activeTtsLang = "ja";
 let ttsLanguageKeys = ["ja", "en"];
 let ttsLanguageLabels = { ja: "Japanese", en: "English" };
 let isProcessing = false;
+let isChangingTtsLang = false;
+let isSessionMutationPending = false;
 let isRecording = false;
 let isSpeaking = false;
+let chatRequestVersion = 0;
 
 let currentAudio = null;
 let currentAudioUrl = null;
@@ -82,7 +85,11 @@ function applyTheme(isDark) {
 }
 
 // Restore saved theme immediately on load
-applyTheme(localStorage.getItem(THEME_STORAGE_KEY) === "1");
+let savedDarkMode = false;
+try {
+  savedDarkMode = localStorage.getItem(THEME_STORAGE_KEY) === "1";
+} catch (_) {}
+applyTheme(savedDarkMode);
 
 themeToggleBtn.addEventListener("click", () => {
   const nextIsDark = !document.body.classList.contains("dark-mode");
@@ -96,10 +103,19 @@ function updateTtsLangButton(langKey) {
 }
 
 ttsLangToggleBtn.addEventListener("click", async () => {
-  if (isProcessing) return;
+  if (
+    isProcessing ||
+    isChangingTtsLang ||
+    isSessionMutationPending ||
+    !ttsLanguageKeys.length
+  )
+    return;
   const idx = ttsLanguageKeys.indexOf(activeTtsLang);
   const nextLang = ttsLanguageKeys[(idx + 1) % ttsLanguageKeys.length];
 
+  isChangingTtsLang = true;
+  ttsLangToggleBtn.disabled = true;
+  stopCurrentAudio();
   try {
     const res = await fetch("/api/tts-language", {
       method: "POST",
@@ -114,6 +130,9 @@ ttsLangToggleBtn.addEventListener("click", async () => {
     live2d.showReactionBadge(`Voice: ${data.label}`);
   } catch (err) {
     alert("Language switch failed: " + err.message);
+  } finally {
+    isChangingTtsLang = false;
+    ttsLangToggleBtn.disabled = isProcessing || isSessionMutationPending;
   }
 });
 
@@ -208,10 +227,12 @@ function appendMessage(text, sender, updateFloating = true) {
 
 function setUIState(locked, statusLabel) {
   isProcessing = locked;
-  userInput.disabled = locked;
-  sendBtn.disabled = locked;
-  micBtn.disabled = locked;
-  mobileMicBtn.disabled = locked;
+  userInput.disabled = locked || isSessionMutationPending;
+  sendBtn.disabled = locked || isSessionMutationPending;
+  micBtn.disabled = locked || isSessionMutationPending;
+  mobileMicBtn.disabled = locked || isSessionMutationPending;
+  ttsLangToggleBtn.disabled =
+    locked || isChangingTtsLang || isSessionMutationPending;
   statusText.textContent = statusLabel;
   statusOrb.classList.toggle("busy", locked);
 
@@ -265,6 +286,9 @@ function getLiveSpeechAmplitude() {
 }
 
 function stopCurrentAudio() {
+  const interrupted = Boolean(
+    currentAudio && !currentAudio.paused && !currentAudio.ended
+  );
   isSpeaking = false;
   if (currentMediaSource) {
     try {
@@ -273,20 +297,28 @@ function stopCurrentAudio() {
     currentMediaSource = null;
   }
   if (currentAudio) {
-    currentAudio.pause();
-    currentAudio.currentTime = 0;
+    const audio = currentAudio;
     currentAudio = null;
+    audio.onended = null;
+    audio.onerror = null;
+    audio.pause();
+    audio.currentTime = 0;
   }
   if (currentAudioUrl) {
     URL.revokeObjectURL(currentAudioUrl);
     currentAudioUrl = null;
   }
   voiceStatus.textContent = "Voice Ready";
+  if (interrupted) {
+    live2d.cancelExpressionReset();
+    live2d.scheduleExpressionReset(3000);
+  }
 }
 
-function playBase64Audio(base64String) {
+function playBase64Audio(base64String, mimeType = "audio/mp3") {
   if (!base64String) return;
   stopCurrentAudio();
+  live2d.cancelExpressionReset();
 
   try {
     ensurePlaybackAnalyser();
@@ -297,7 +329,8 @@ function playBase64Audio(base64String) {
       bytes[i] = binaryString.charCodeAt(i);
     }
 
-    const audioBlob = new Blob([bytes], { type: "audio/mp3" });
+    const audioType = mimeType === "audio/wav" ? "audio/wav" : "audio/mp3";
+    const audioBlob = new Blob([bytes], { type: audioType });
     currentAudioUrl = URL.createObjectURL(audioBlob);
     currentAudio = new Audio(currentAudioUrl);
 
@@ -316,18 +349,21 @@ function playBase64Audio(base64String) {
     };
     currentAudio.onerror = () => {
       stopCurrentAudio();
+      voiceStatus.textContent = "Audio Error";
       live2d.scheduleExpressionReset(3000);
     };
 
     currentAudio.play().catch((err) => {
       console.warn("[Autoplay Blocked]", err);
-      isSpeaking = false;
+      stopCurrentAudio();
       voiceStatus.textContent = "Audio Blocked";
       live2d.scheduleExpressionReset(3000);
     });
   } catch (error) {
     console.error("[Audio Decode Error]", error);
-    isSpeaking = false;
+    stopCurrentAudio();
+    voiceStatus.textContent = "Audio Error";
+    live2d.scheduleExpressionReset(3000);
   }
 }
 
@@ -376,9 +412,20 @@ live2d.init();
 // ---------------------------------------------------------------------------
 async function sendMessageToBackend(messageText) {
   const trimmed = messageText.trim();
-  if (!trimmed || isProcessing) return;
+  if (
+    !trimmed ||
+    isProcessing ||
+    isChangingTtsLang ||
+    isSessionMutationPending
+  )
+    return;
+  const requestVersion = ++chatRequestVersion;
 
-  ensurePlaybackAnalyser(); // Warm up audio inside user flow (helps mobile Chrome/Safari)
+  try {
+    ensurePlaybackAnalyser(); // Warm up audio inside user flow (helps mobile Chrome/Safari)
+  } catch (error) {
+    console.warn("[Audio Context Unavailable]", error);
+  }
   stopCurrentAudio();
   appendMessage(trimmed, "user");
   userInput.value = "";
@@ -396,16 +443,25 @@ async function sendMessageToBackend(messageText) {
     if (data.stale) return; // Ignored because user reset or imported mid-reply
 
     appendMessage(data.reply, "ai");
+
+    if (window.updateCallSubtitle)
+      window.updateCallSubtitle(trimmed, "user");
+    if (window.updateCallSubtitle)
+      window.updateCallSubtitle(data.reply, "assistant");
+
     if (data.expression) {
       const fallbackDelay = data.audio_base64 ? 0 : 3000;
       live2d.setExpression(data.expression, fallbackDelay);
     }
-    if (data.audio_base64) playBase64Audio(data.audio_base64);
+    if (data.audio_base64)
+      playBase64Audio(data.audio_base64, data.audio_mime);
   } catch (error) {
     appendMessage("Error: " + error.message, "ai");
   } finally {
-    setUIState(false, "Online");
-    if (window.innerWidth > 820) userInput.focus();
+    if (requestVersion === chatRequestVersion) {
+      setUIState(false, "Online");
+      if (window.innerWidth > 820) userInput.focus();
+    }
   }
 }
 
@@ -417,11 +473,13 @@ chatForm.addEventListener("submit", (e) => {
 
 // --- RESET CHAT (uses standard confirm() dialog) ---
 resetChatBtn.addEventListener("click", async () => {
+  if (isSessionMutationPending) return;
   const approved = confirm(
     "Reset this chat session and start fresh? Unsaved messages will be lost."
   );
   if (!approved) return;
 
+  isSessionMutationPending = true;
   if (isRecording) stopMicStream(false);
   stopCurrentAudio();
 
@@ -429,6 +487,7 @@ resetChatBtn.addEventListener("click", async () => {
     const res = await fetch("/api/chat/reset", { method: "POST" });
     if (!res.ok) throw new Error("Failed to reset chat on server.");
 
+    chatRequestVersion++;
     chatBox.innerHTML = "";
     appendMessage(
       "Chat cleared! Let's start fresh—what's on your mind?",
@@ -441,6 +500,9 @@ resetChatBtn.addEventListener("click", async () => {
     setSidebarOpen(false);
   } catch (err) {
     alert("Could not reset chat: " + err.message);
+  } finally {
+    isSessionMutationPending = false;
+    setUIState(isProcessing, isProcessing ? statusText.textContent : "Online");
   }
 });
 
@@ -476,8 +538,9 @@ importChatBtn.addEventListener("click", () => {
 
 importChatInput.addEventListener("change", async () => {
   const file = importChatInput.files?.[0];
-  if (!file) return;
+  if (!file || isSessionMutationPending) return;
 
+  isSessionMutationPending = true;
   if (isRecording) stopMicStream(false);
   stopCurrentAudio();
 
@@ -492,6 +555,7 @@ importChatInput.addEventListener("change", async () => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Could not import chat.");
 
+    chatRequestVersion++;
     chatBox.innerHTML = "";
     const restored = data.messages || [];
     restored.forEach((m) => {
@@ -512,6 +576,9 @@ importChatInput.addEventListener("change", async () => {
     live2d.showReactionBadge(`Loaded ${data.count} messages`);
   } catch (err) {
     alert("Import failed: " + err.message);
+  } finally {
+    isSessionMutationPending = false;
+    setUIState(isProcessing, isProcessing ? statusText.textContent : "Online");
   }
 });
 
@@ -519,6 +586,7 @@ importChatInput.addEventListener("change", async () => {
 // 9. UNIVERSAL 16kHz WEBSOCKET MICROPHONE (SenseVoiceSmall + Silero VAD)
 // ---------------------------------------------------------------------------
 let sttSocket = null;
+let isStartingMic = false;
 let micAudioCtx = null;
 let micMediaStream = null;
 let micSourceNode = null;
@@ -581,13 +649,25 @@ function stopMicStream(flushRemaining = false) {
 
   if (sttSocket) {
     if (flushRemaining && sttSocket.readyState === WebSocket.OPEN) {
-      sttSocket.send("flush");
       const socketToClose = sttSocket;
       sttSocket = null;
-      setTimeout(() => socketToClose.close(), 400);
+      try {
+        socketToClose.send("flush");
+        setTimeout(() => {
+          if (socketToClose.readyState < WebSocket.CLOSING) {
+            socketToClose.close();
+          }
+        }, 400);
+      } catch (error) {
+        console.warn("[STT Flush Error]", error);
+        socketToClose.close();
+      }
     } else {
-      sttSocket.close();
+      const socketToClose = sttSocket;
       sttSocket = null;
+      if (socketToClose.readyState < WebSocket.CLOSING) {
+        socketToClose.close();
+      }
     }
   }
 
@@ -595,22 +675,26 @@ function stopMicStream(flushRemaining = false) {
 }
 
 async function startMicStream() {
-  if (isProcessing || isRecording) return;
+  if (isProcessing || isSessionMutationPending || isRecording || isStartingMic)
+    return;
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     alert("Microphone access requires localhost or HTTPS in your browser.");
     return;
   }
 
-  ensurePlaybackAnalyser(); // Unlocks mobile audio playback on mic tap gesture
-  stopCurrentAudio();
+  isStartingMic = true;
 
   try {
-    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
-    sttSocket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/stt`);
-    sttSocket.binaryType = "arraybuffer";
+    ensurePlaybackAnalyser(); // Unlocks mobile audio playback on mic tap gesture
+    stopCurrentAudio();
 
-    sttSocket.onmessage = (event) => {
+    const wsProtocol = window.location.protocol === "https:" ? "wss:" : "ws:";
+    const socket = new WebSocket(`${wsProtocol}//${window.location.host}/ws/stt`);
+    sttSocket = socket;
+    socket.binaryType = "arraybuffer";
+
+    socket.onmessage = (event) => {
       try {
         const payload = JSON.parse(event.data);
         if (payload.type === "final" && payload.text) {
@@ -626,11 +710,20 @@ async function startMicStream() {
       }
     };
 
-    sttSocket.onerror = () => stopMicStream(false);
-
+    let socketOpened = false;
     await new Promise((resolve, reject) => {
-      sttSocket.onopen = resolve;
-      sttSocket.onerror = reject;
+      socket.onopen = () => {
+        socketOpened = true;
+        resolve();
+      };
+      socket.onerror = () => {
+        if (socketOpened) stopMicStream(false);
+        else reject(new Error("Speech recognition WebSocket failed to connect."));
+      };
+      socket.onclose = () => {
+        if (socketOpened) stopMicStream(false);
+        else reject(new Error("Speech recognition WebSocket closed before connecting."));
+      };
     });
 
     micMediaStream = await navigator.mediaDevices.getUserMedia({
@@ -641,6 +734,9 @@ async function startMicStream() {
         autoGainControl: true,
       },
     });
+    if (sttSocket !== socket || socket.readyState !== WebSocket.OPEN) {
+      throw new Error("Speech recognition connection closed during microphone setup.");
+    }
 
     const AudioCtx = window.AudioContext || window.webkitAudioContext;
     micAudioCtx = new AudioCtx();
@@ -662,7 +758,12 @@ async function startMicStream() {
       setMicMeterPercent(Math.round(rms * 420));
 
       const pcm16k = downsampleTo16kHz(rawInput, micAudioCtx.sampleRate);
-      sttSocket.send(pcm16k.buffer);
+      try {
+        sttSocket.send(pcm16k.buffer);
+      } catch (error) {
+        console.error("[STT Send Error]", error);
+        stopMicStream(false);
+      }
     };
 
     micSourceNode.connect(micProcessorNode);
@@ -682,11 +783,13 @@ async function startMicStream() {
     alert(
       "Could not start microphone stream. Check browser mic permissions and server console."
     );
+  } finally {
+    isStartingMic = false;
   }
 }
 
 function toggleMicrophone() {
-  if (isProcessing) return;
+  if (isProcessing || isSessionMutationPending || isStartingMic) return;
   if (isRecording) {
     stopMicStream(true);
   } else {

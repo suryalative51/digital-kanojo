@@ -190,51 +190,17 @@ MODELS = {
         },
     },
 
-    "hoshino": {
-        "display_name": "Hoshino",
-        "character_name": "Hoshino",
-        "folder_name": "hoshino",
-        "tts_voice": "en-US-AvaNeural",
+    "mao_pro": {
+        "display_name": "Mao Pro",
+        "character_name": "Mao Pro",
+        "folder_name": "mao_pro",
+        "tts_voice": "ja-JP-NanamiNeural",
         "tts_rate": "+0%",
-        "tts_pitch": "+0Hz",
-        "default_scale": 1.0,
+        "tts_pitch": "+2Hz",
+        "default_scale": 1.3,
         "default_offset_y": 0,
         "persona": (
-            "You are Hoshino, a relaxed, warm, and slightly sleepy AI companion. "
-            "Keep replies natural and concise (1 to 3 sentences), with no markdown or emojis."
-        ),
-        "expressions": {"Neutral": "normal calm conversation"},
-        "touch_reactions": {"head": [], "body": []},
-    },
-
-    "tingyun": {
-        "display_name": "Ruan Mei",
-        "character_name": "Ruan Mei",
-        "folder_name": "tingyun",
-        "tts_voice": "en-US-AvaNeural",
-        "tts_rate": "+0%",
-        "tts_pitch": "+0Hz",
-        "default_scale": 1.0,
-        "default_offset_y": 0,
-        "persona": (
-            "You are Ruan mei, a relaxed, warm, and slightly sleepy AI girlfriend. "
-            "Keep replies natural and concise (1 to 3 sentences), with no markdown or emojis."
-        ),
-        "expressions": {"Neutral": "normal calm conversation"},
-        "touch_reactions": {"head": [], "body": []},
-    },
-
-    "ellen": {
-        "display_name": "Ellen",
-        "character_name": "Ellen",
-        "folder_name": "ellen",
-        "tts_voice": "en-US-AvaNeural",
-        "tts_rate": "+0%",
-        "tts_pitch": "-2Hz",
-        "default_scale": 1.0,
-        "default_offset_y": 0,
-        "persona": (
-            "You are Ellen, a cool, witty, and subtly caring AI companion. "
+            "You are Mao, a cool, witty, and subtly caring AI companion. "
             "Keep replies natural and concise (1 to 3 sentences), with no markdown or emojis."
         ),
         "expressions": {"Neutral": "normal calm conversation"},

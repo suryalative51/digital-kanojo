@@ -25,6 +25,7 @@ from character_config import (
 )
 from stt_engine import SenseVoiceEngine
 from voice_fx import VoiceFXProcessor
+from memory_store import MAX_MEMORIES, MAX_MEMORY_LENGTH, MAX_PROMPT_MEMORIES, MemoryStore
 
 # ---------------------------------------------------------------------------
 # 1. ENVIRONMENT & CONFIG LOADING
@@ -57,14 +58,86 @@ if ACTIVE_TTS_LANGUAGE not in TTS_PRESETS:
 active_tts_lang: str = ACTIVE_TTS_LANGUAGE
 
 
-def build_system_prompts(lang_key: str) -> tuple[str, str]:
+TIME_PERIODS = {
+    "morning": {
+        "label": "Morning",
+        "mood_hint": "bright, fresh, and gently encouraging as the day starts",
+    },
+    "day": {
+        "label": "Afternoon",
+        "mood_hint": "upbeat, lively, and supportive during midday activities",
+    },
+    "evening": {
+        "label": "Evening",
+        "mood_hint": "warm, golden, and relaxed as the day winds down",
+    },
+    "night": {
+        "label": "Night",
+        "mood_hint": "cozy, soft, and affectionate after a long day",
+    },
+    "late_night": {
+        "label": "Late Night",
+        "mood_hint": "quiet, sleepy-sweet, and playfully concerned about staying up late",
+    },
+}
+
+
+def get_time_context() -> dict:
+    """Uses local laptop time (matches phone on local Wi-Fi) with zero external calls."""
+    now = datetime.now()
+    hour = now.hour
+    if 5 <= hour < 11:
+        period = "morning"
+    elif 11 <= hour < 16:
+        period = "day"
+    elif 16 <= hour < 19:
+        period = "evening"
+    elif 19 <= hour < 23:
+        period = "night"
+    else:
+        period = "late_night"
+
+    info = TIME_PERIODS[period]
+    hour_12 = hour % 12 or 12
+    ampm = "AM" if hour < 12 else "PM"
+    formatted = f"{now.strftime('%A, %B')} {now.day}, {now.year} at {hour_12}:{now.minute:02d} {ampm}"
+
+    return {
+        "period": period,
+        "label": info["label"],
+        "formatted": formatted,
+        "prompt_block": (
+            "[CURRENT LOCAL TIME]\n"
+            f"It is currently {formatted} ({info['label']}). "
+            f"Let this naturally color your mood—{info['mood_hint']}—without announcing the clock every reply unless relevant."
+        ),
+    }
+
+
+def build_system_prompts(
+    lang_key: str,
+    memories: list[dict] | None = None,
+    time_info: dict | None = None,
+) -> tuple[str, str]:
+    sections = [MODEL_CFG["persona"].strip()]
+
     lang_note = TTS_PRESETS[lang_key].get("language_instruction", "").strip()
-    base_persona = (
-        f"{MODEL_CFG['persona'].strip()}\n\n"
-        + (f"{lang_note}\n\n" if lang_note else "")
-        + "For every reply, choose the single facial expression that best fits your tone:\n"
-        + f"{expression_rules_text}"
+    if lang_note:
+        sections.append(lang_note)
+
+    if time_info and time_info.get("prompt_block"):
+        sections.append(time_info["prompt_block"])
+
+    memory_block = memory_store.format_for_prompt(memories) if "memory_store" in globals() else ""
+    if memory_block:
+        sections.append(memory_block)
+
+    sections.append(
+        "For every reply, choose the single facial expression that best fits your tone:\n"
+        f"{expression_rules_text}"
     )
+
+    base_persona = "\n\n".join(sections)
     openai_prompt = (
         f"{base_persona}\n\n"
         "CRITICAL OUTPUT FORMAT:\n"
@@ -222,6 +295,10 @@ class GeminiProvider:
         gemini_history = build_gemini_history_contents(history_items) if history_items else None
         self.chat_session = self._create_session(history=gemini_history if gemini_history else None)
 
+    def sync_system_prompt(self, history_items: list[dict], system_prompt: str) -> None:
+        if system_prompt != self.system_prompt:
+            self.reset(history_items, system_prompt=system_prompt)
+
     async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str]:
         active_chat = self.chat_session
         response = await active_chat.send_message(user_text)
@@ -248,6 +325,10 @@ class OpenAICompatibleProvider:
 
     def reset(self, history_items: list[dict] | None = None, system_prompt: str | None = None) -> None:
         # Stateless HTTP API: main.py's conversation_history is the single source of truth
+        pass
+
+    def sync_system_prompt(self, history_items: list[dict], system_prompt: str) -> None:
+        # Stateless HTTP API: system_prompt is sent fresh on every generate() call
         pass
 
     async def _post_completion(self, payload: dict) -> httpx.Response:
@@ -291,8 +372,33 @@ class OpenAICompatibleProvider:
             raise RuntimeError(f"LLM API error {resp.status_code}: {resp.text[:300]}")
 
         data = resp.json()
-        raw_content = data["choices"][0]["message"]["content"]
-        return parse_llm_json_reply(raw_content)
+        if not isinstance(data, dict):
+            raise RuntimeError("LLM API returned an invalid response.")
+        choices = data.get("choices")
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise RuntimeError("LLM API returned no completion choices.")
+
+        choice = choices[0]
+        if choice.get("finish_reason") == "length":
+            raise RuntimeError(f"LLM response was truncated at {self.max_tokens} tokens.")
+
+        message = choice.get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError("LLM API returned an invalid completion message.")
+        raw_content = message.get("content")
+        if isinstance(raw_content, list):
+            raw_content = "".join(
+                part.get("text", "")
+                for part in raw_content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        if not isinstance(raw_content, str):
+            raw_content = ""
+
+        reply, expression = parse_llm_json_reply(raw_content)
+        if not reply:
+            raise RuntimeError("LLM API returned an empty or thinking-only response.")
+        return reply, expression
 
     async def close(self) -> None:
         await self.http_client.aclose()
@@ -309,8 +415,14 @@ def create_llm_provider(cfg: dict, system_prompt: str):
 # ---------------------------------------------------------------------------
 # 4. APP INITIALIZATION & LIFESPAN
 # ---------------------------------------------------------------------------
-_init_char_prompt, _ = build_system_prompts(active_tts_lang)
+memory_store = MemoryStore("memory.json")
+_init_char_prompt, _ = build_system_prompts(
+    active_tts_lang,
+    memories=memory_store.items,
+    time_info=get_time_context(),
+)
 llm_provider = create_llm_provider(PROVIDER_CFG, _init_char_prompt)
+
 conversation_history: list[dict] = []
 session_version: int = 0
 session_lock = asyncio.Lock()
@@ -324,6 +436,10 @@ async def lifespan(_app: FastAPI):
     print(f"[LLM] Active Provider : {ACTIVE_PROVIDER_KEY}")
     print(f"[LLM] Active Model    : {PROVIDER_CFG['model']}")
     print(f"[Live2D] Character    : {CHARACTER_NAME} ({ACTIVE_MODEL_KEY})")
+
+    t_ctx = get_time_context()
+    print(f"[Time] Local Clock    : {t_ctx['formatted']} ({t_ctx['label']})")
+    print(f"[Memory] Loaded       : {len(memory_store.items)}/{MAX_MEMORIES} core memories")
     yield
     await llm_provider.close()
 
@@ -471,12 +587,13 @@ def get_active_model_info():
         "touch_reactions": MODEL_CFG.get("touch_reactions", {"head": [], "body": []}),
         "llm_provider": ACTIVE_PROVIDER_KEY,
         "llm_model": PROVIDER_CFG["model"],
-        "error": error_msg,
         "tts_language": active_tts_lang,
         "tts_languages": [
             {"key": k, "label": v["label"], "voice": v["tts_voice"]}
             for k, v in TTS_PRESETS.items()
         ],
+        "time_period": get_time_context()["period"],
+        "error": error_msg,
     }
 
 
@@ -490,10 +607,18 @@ async def chat(request: ChatRequest):
         start_version = session_version
         history_snapshot = list(conversation_history)
         active_lang = active_tts_lang
-        _, openai_prompt = build_system_prompts(active_lang)
+        char_prompt, openai_prompt = build_system_prompts(
+            active_lang,
+            memories=memory_store.items,
+            time_info=get_time_context(),
+        )
+        llm_provider.sync_system_prompt(history_snapshot, char_prompt)
 
     try:
         reply_text, expr_name = await llm_provider.generate(user_text, history_snapshot, openai_prompt)
+        reply_text = reply_text.strip()
+        if not reply_text:
+            raise RuntimeError("LLM returned an empty reply.")
 
         async with session_lock:
             if session_version == start_version:
@@ -503,10 +628,14 @@ async def chat(request: ChatRequest):
                 return {"stale": True}
 
         audio_base64, audio_mime = await generate_speech_base64(reply_text, active_lang)
+        async with session_lock:
+            if session_version != start_version:
+                return {"stale": True}
         return {
             "reply": reply_text,
             "expression": expr_name,
             "audio_base64": audio_base64,
+            "audio_mime": audio_mime,
         }
 
     except Exception as e:
@@ -529,7 +658,7 @@ class TtsLanguageRequest(BaseModel):
 
 @app.post("/api/tts-language")
 async def set_tts_language(request: TtsLanguageRequest):
-    global active_tts_lang
+    global active_tts_lang, session_version
     lang_key = request.language.strip().lower()
     if lang_key not in TTS_PRESETS:
         raise HTTPException(
@@ -538,8 +667,14 @@ async def set_tts_language(request: TtsLanguageRequest):
         )
 
     async with session_lock:
+        if lang_key != active_tts_lang:
+            session_version += 1
         active_tts_lang = lang_key
-        char_prompt, _ = build_system_prompts(lang_key)
+        char_prompt, _ = build_system_prompts(
+            lang_key,
+            memories=memory_store.items,
+            time_info=get_time_context(),
+        )
         llm_provider.reset(list(conversation_history), system_prompt=char_prompt)
 
     preset = TTS_PRESETS[lang_key]
@@ -549,6 +684,59 @@ async def set_tts_language(request: TtsLanguageRequest):
         "label": preset["label"],
         "voice": preset["tts_voice"],
     }
+
+class MemoryCreateRequest(BaseModel):
+    text: str
+    pinned: bool = False
+
+
+class MemoryUpdateRequest(BaseModel):
+    text: str | None = None
+    pinned: bool | None = None
+
+
+@app.get("/api/memories")
+async def list_memories():
+    async with session_lock:
+        items = memory_store.get_sorted()
+    return {
+        "memories": items,
+        "max_items": MAX_MEMORIES,
+        "max_length": MAX_MEMORY_LENGTH,
+        "max_prompt_items": MAX_PROMPT_MEMORIES,
+    }
+
+
+@app.post("/api/memories")
+async def create_memory(request: MemoryCreateRequest):
+    try:
+        async with session_lock:
+            entry, items = memory_store.add(request.text, pinned=request.pinned)
+        return {"status": "ok", "memory": entry, "memories": items}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.patch("/api/memories/{memory_id}")
+async def update_memory(memory_id: str, request: MemoryUpdateRequest):
+    try:
+        async with session_lock:
+            result = memory_store.update(memory_id, text=request.text, pinned=request.pinned)
+        if result is None:
+            raise HTTPException(status_code=404, detail="Memory not found.")
+        entry, items = result
+        return {"status": "ok", "memory": entry, "memories": items}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/memories/{memory_id}")
+async def delete_memory(memory_id: str):
+    async with session_lock:
+        items = memory_store.delete(memory_id)
+    if items is None:
+        raise HTTPException(status_code=404, detail="Memory not found.")
+    return {"status": "ok", "memories": items}
 
 
 @app.get("/api/chat/export")
