@@ -5,7 +5,7 @@ build/
 dist/
 wheels/
 *.egg-info/
-pyproject.toml
+src/
 
 # Virtual environments
 .venv/
@@ -29,3 +29,11 @@ Thumbs.db
 
 # MKCERT
 certs/
+
+# Project Digital Kanojo data, local models & generated files
+memory.json
+memory.json.tmp
+models/stt/
+static/models/
+fx_test_*
+*_chat_*.txt

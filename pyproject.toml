@@ -1,19 +1,22 @@
 [project]
 name = "project-digital-kanojo"
 version = "0.1.0"
-description = "Add your description here"
+description = "hello hehehe"
 readme = "README.md"
 authors = [
-    { name = "NatsumeTakashi51", email = "suryalatifff51@gmail.com" }
+    { name = "user", email = "email@gmail.com" }
 ]
 requires-python = ">=3.12"
 dependencies = [
     "edge-tts>=7.4.2",
     "fastapi>=0.168.1",
     "google-genai>=3.9.0",
+    "httpx>=0.29.0",
     "numpy>=2.5.5",
+    "praat-parselmouth>=0.4.7",
     "python-dotenv>=1.2.4",
     "python-multipart>=0.0.34",
+    "scipy>=1.18.1",
     "sherpa-onnx>=2.0.4",
     "uvicorn>=0.57.0",
     "vosk>=0.3.45",
