@@ -100,7 +100,8 @@ def get_time_context() -> dict:
     info = TIME_PERIODS[period]
     hour_12 = hour % 12 or 12
     ampm = "AM" if hour < 12 else "PM"
-    formatted = f"{now.strftime('%A, %B')} {now.day}, {now.year} at {hour_12}:{now.minute:02d} {ampm}"
+    date_label = f"{now.strftime('%A, %B')} {now.day}, {now.year}"
+    formatted = f"{date_label} at {hour_12}:{now.minute:02d} {ampm}"
 
     return {
         "period": period,
@@ -111,6 +112,12 @@ def get_time_context() -> dict:
             f"It is currently {formatted} ({info['label']}). "
             f"Let this naturally color your mood—{info['mood_hint']}—without announcing the clock every reply unless relevant."
         ),
+        # Period-level block keeps Gemini's system_instruction stable between minute ticks
+        "stable_prompt_block": (
+            "[CURRENT TIME OF DAY]\n"
+            f"Today is {date_label} ({info['label']}). "
+            f"Let this naturally color your mood—{info['mood_hint']}—without announcing the time every reply unless relevant."
+        ),
     }
 
 
@@ -119,34 +126,45 @@ def build_system_prompts(
     memories: list[dict] | None = None,
     time_info: dict | None = None,
 ) -> tuple[str, str]:
-    sections = [MODEL_CFG["persona"].strip()]
+    shared_prefix = [MODEL_CFG["persona"].strip()]
 
     lang_note = TTS_PRESETS[lang_key].get("language_instruction", "").strip()
     if lang_note:
-        sections.append(lang_note)
+        shared_prefix.append(lang_note)
 
-    if time_info and time_info.get("prompt_block"):
-        sections.append(time_info["prompt_block"])
-
+    # Format core memories once instead of duplicating work across prompts
+    shared_suffix: list[str] = []
     memory_block = memory_store.format_for_prompt(memories) if "memory_store" in globals() else ""
     if memory_block:
-        sections.append(memory_block)
+        shared_suffix.append(memory_block)
 
-    sections.append(
+    shared_suffix.append(
         "For every reply, choose the single facial expression that best fits your tone:\n"
         f"{expression_rules_text}"
     )
 
-    base_persona = "\n\n".join(sections)
+    # Gemini gets stable period-level time so its stateful chat session isn't rebuilt every minute
+    gemini_sections = list(shared_prefix)
+    if time_info and time_info.get("stable_prompt_block"):
+        gemini_sections.append(time_info["stable_prompt_block"])
+    gemini_sections.extend(shared_suffix)
+    gemini_prompt = "\n\n".join(gemini_sections)
+
+    # Stateless OpenAI-compatible providers (Cloudflare) get exact minute-level time every turn
+    openai_sections = list(shared_prefix)
+    if time_info and time_info.get("prompt_block"):
+        openai_sections.append(time_info["prompt_block"])
+    openai_sections.extend(shared_suffix)
+    openai_base = "\n\n".join(openai_sections)
     openai_prompt = (
-        f"{base_persona}\n\n"
+        f"{openai_base}\n\n"
         "CRITICAL OUTPUT FORMAT:\n"
         "Respond ONLY with a valid JSON object containing exactly these two keys:\n"
         '{"reply": "your spoken dialogue here", "expression": "ExactExpressionName"}\n'
         f"Allowed expression values: {', '.join(json.dumps(e) for e in ALLOWED_EXPRESSIONS)}.\n"
         "Do not wrap the JSON in extra commentary or markdown."
     )
-    return base_persona, openai_prompt
+    return gemini_prompt, openai_prompt
 
 
 # ---------------------------------------------------------------------------
@@ -168,28 +186,44 @@ def sanitize_expression(expr_name: str | None) -> str:
     return "Neutral"
 
 
+def _extract_reply_from_obj(data: object) -> tuple[str, str] | None:
+    if not isinstance(data, dict) or "reply" not in data:
+        return None
+    raw_reply = data.get("reply")
+    # Reject null/bool/nested objects instead of turning them into literal "None" or "{...}"
+    if isinstance(raw_reply, str):
+        reply_text = raw_reply.strip()
+    elif isinstance(raw_reply, (int, float)) and not isinstance(raw_reply, bool):
+        reply_text = str(raw_reply)
+    else:
+        reply_text = ""
+
+    raw_expr = data.get("expression")
+    expr_name = sanitize_expression(raw_expr if isinstance(raw_expr, str) else None)
+    return reply_text, expr_name
+
+
 def parse_llm_json_reply(raw_text: str) -> tuple[str, str]:
     """
     Safely parses {"reply": "...", "expression": "..."} from any LLM.
-    Falls back cleanly to plain text + "Neutral" if a model ignores JSON formatting.
+    Returns ("", expr) when "reply" is null/invalid so callers reject it cleanly.
     """
     cleaned = THINK_TAG_RE.sub("", raw_text or "").strip()
     cleaned = CODE_FENCE_RE.sub("", cleaned).strip()
 
-    for candidate in (cleaned,):
-        try:
-            data = json.loads(candidate)
-            if isinstance(data, dict) and "reply" in data:
-                return str(data["reply"]).strip(), sanitize_expression(str(data.get("expression", "Neutral")))
-        except (json.JSONDecodeError, TypeError):
-            pass
+    try:
+        parsed = _extract_reply_from_obj(json.loads(cleaned))
+        if parsed is not None:
+            return parsed
+    except (json.JSONDecodeError, TypeError):
+        pass
 
     match = JSON_OBJECT_RE.search(cleaned)
     if match:
         try:
-            data = json.loads(match.group(0))
-            if isinstance(data, dict) and "reply" in data:
-                return str(data["reply"]).strip(), sanitize_expression(str(data.get("expression", "Neutral")))
+            parsed = _extract_reply_from_obj(json.loads(match.group(0)))
+            if parsed is not None:
+                return parsed
         except (json.JSONDecodeError, TypeError):
             pass
 
@@ -276,6 +310,7 @@ class GeminiProvider:
         self.system_prompt = system_prompt
         self.client = genai.Client(api_key=cfg["api_key"])
         self.chat_session = self._create_session(history=None)
+        self._chat_lock = asyncio.Lock()
 
     def _create_session(self, history: list[types.Content] | None):
         return self.client.aio.chats.create(
@@ -300,10 +335,19 @@ class GeminiProvider:
             self.reset(history_items, system_prompt=system_prompt)
 
     async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str]:
-        active_chat = self.chat_session
-        response = await active_chat.send_message(user_text)
+        # Prevent overlapping requests from mutating the same stateful Gemini chat session
+        async with self._chat_lock:
+            active_chat = self.chat_session
+            response = await active_chat.send_message(user_text)
+
         if response.parsed is not None:
-            return str(response.parsed.reply).strip(), sanitize_expression(str(response.parsed.expression))
+            raw_reply = response.parsed.reply
+            reply_text = raw_reply.strip() if isinstance(raw_reply, str) else ""
+            raw_expr = response.parsed.expression
+            expr_name = sanitize_expression(raw_expr if isinstance(raw_expr, str) else None)
+            if not reply_text:
+                raise RuntimeError("LLM returned an empty reply.")
+            return reply_text, expr_name
         return parse_llm_json_reply(response.text or "")
 
     async def close(self) -> None:
@@ -484,6 +528,23 @@ def clean_text_for_tts(text: str) -> str:
     return re.sub(r"\s+", " ", cleaned).strip()
 
 
+TTS_TIMEOUT_SECONDS = 15.0  # Keeps a stalled Edge-TTS socket from locking /api/chat indefinitely
+
+
+async def _stream_edge_tts(text: str, preset: dict) -> bytes:
+    communicate = edge_tts.Communicate(
+        text=text,
+        voice=preset["tts_voice"],
+        rate=preset["tts_rate"],
+        pitch=preset["tts_pitch"],
+    )
+    audio_buffer = bytearray()
+    async for chunk in communicate.stream():
+        if chunk["type"] == "audio":
+            audio_buffer.extend(chunk["data"])
+    return bytes(audio_buffer)
+
+
 async def generate_speech_base64(text: str, lang_key: str) -> tuple[str | None, str]:
     speakable_text = clean_text_for_tts(text)
     if not speakable_text:
@@ -491,23 +552,19 @@ async def generate_speech_base64(text: str, lang_key: str) -> tuple[str | None, 
 
     preset = TTS_PRESETS[lang_key]
     try:
-        communicate = edge_tts.Communicate(
-            text=speakable_text,
-            voice=preset["tts_voice"],
-            rate=preset["tts_rate"],
-            pitch=preset["tts_pitch"],
+        raw_audio = await asyncio.wait_for(
+            _stream_edge_tts(speakable_text, preset),
+            timeout=TTS_TIMEOUT_SECONDS,
         )
-        audio_buffer = bytearray()
-        async for chunk in communicate.stream():
-            if chunk["type"] == "audio":
-                audio_buffer.extend(chunk["data"])
-
-        if not audio_buffer:
+        if not raw_audio:
             return None, "audio/mp3"
 
-        processed_bytes, mime_type = await voice_fx.process(bytes(audio_buffer), preset["fx"])
+        processed_bytes, mime_type = await voice_fx.process(raw_audio, preset["fx"])
         return base64.b64encode(processed_bytes).decode("utf-8"), mime_type
 
+    except asyncio.TimeoutError:
+        print(f"[TTS Warning] Edge-TTS timed out after {TTS_TIMEOUT_SECONDS:.0f}s; returning text only.")
+        return None, "audio/mp3"
     except Exception as tts_error:
         print(f"[TTS Warning] Failed to synthesize audio: {tts_error}")
         return None, "audio/mp3"
@@ -795,14 +852,21 @@ async def websocket_stt(websocket: WebSocket):
     try:
         while True:
             message = await websocket.receive()
+            if message.get("type") == "websocket.disconnect":
+                break
             if "bytes" in message and message["bytes"] is not None:
-                pcm_chunk = np.frombuffer(message["bytes"], dtype=np.float32)
-                if pcm_chunk.size > 0:
+                raw_bytes = message["bytes"]
+                # Float32 PCM needs 4-byte alignment; zero-copy count avoids crashes and extra RAM
+                usable_samples = len(raw_bytes) // 4
+                if usable_samples > 0:
+                    pcm_chunk = np.frombuffer(raw_bytes, dtype=np.float32, count=usable_samples)
                     vad.accept_waveform(pcm_chunk)
                     await process_vad_segments()
             elif "text" in message and message["text"] == "flush":
                 vad.flush()
                 await process_vad_segments()
+                # Lets the client close immediately once SenseVoice finishes CPU decoding
+                await websocket.send_json({"type": "flushed"})
     except WebSocketDisconnect:
         pass
     except Exception as ws_err:

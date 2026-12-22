@@ -15,7 +15,7 @@ A lightweight, self-hosted **digital AI companion** web app powered by an intera
 - **Interactive Live2D Stage** — Cubism 4 rendering in the browser with real-time Web Audio lip sync, LLM-driven facial expressions (auto-reset after speech), head/body touch reactions, drag/scale/height controls, and custom wallpapers.
 - **Local Speech-to-Text (STT)** — Browser 16 kHz PCM capture streamed over WebSocket (`/ws/stt`) to `sherpa-onnx` (`SenseVoiceSmall` INT8 + Silero VAD) with live volume metering and pause-to-send.
 - **Tuned Voice Output (TTS + DSP)** — Edge-TTS with live-switchable **Japanese** (`ja-JP-NanamiNeural`) and **English** (`en-US-AvaNeural`) presets, processed in RAM through FFmpeg + SciPy (48 kHz EQ, soft-knee compression, RMS leveling, soft limiter → 24 kHz mono PCM16 WAV, with clean MP3 fallback).
-- **Modular LLM Backends** — Swap between **Google Gemini** (`gemini-3.5-flash-lite`) and any **OpenAI-compatible** endpoint (configured for **Cloudflare Workers AI** out of the box, with JSON Mode auto-fallback, empty/thinking-only reply filtering, and ready-to-uncomment Groq/OpenRouter templates).
+- **Modular LLM Backends** — Swap between **Google Gemini** and any **OpenAI-compatible** endpoint (configured for **Cloudflare Workers AI** out of the box, with JSON Mode auto-fallback, empty/thinking-only reply filtering, and ready-to-uncomment Groq/OpenRouter templates).
 - **Distraction-Free Call Mode** — Full-screen Live2D voice call overlay with live status indicator, call timer, toggleable subtitles, real-time `<canvas>` audio visualizer, and Screen Wake Lock support.
 - **Core Memory Notebook** — Persistent facts saved in human-readable `memory.json` with pin/delete UI in the sidebar, atomic writes (`fsync` + `os.replace`) with rollback safety, and caps of 30 saved / 20 prompted notes (160 chars max).
 - **Time-of-Day Awareness & Glow** — Injects your local time into character mood prompts and shifts an ambient Frutiger Aero wash across Morning, Afternoon, Evening, Night, and Late Night (toggleable).
@@ -47,7 +47,7 @@ Project Digital Kanojo/
 ├── stt_engine.py            # Local SenseVoiceSmall + Silero VAD wrapper
 ├── voice_fx.py              # Lightweight 48 kHz EQ & dynamics processor + audition tool
 ├── start.bat                # Windows quick-start script
-├── .env                     # API keys (do not commit)
+├── .env                     # Your API keys (secret!!)
 ├── certs/                   # Optional mkcert SSL certs for mobile HTTPS mic access
 │   ├── cert.pem
 │   └── key.pem
@@ -159,5 +159,6 @@ ACTIVE_TTS_LANGUAGE = "ja"       # Default voice: "ja" or "en"
 ```
 
 - **Switch languages live:** Use the **Voice** toggle inside the sidebar menu without restarting.
-- **Keep secrets out of Git:** Add `.env`, `certs/`, `memory.json`, `models/stt/`, `fx_test_*`, `.venv/`, and any third-party Live2D model files to `.gitignore` before pushing.
 - **No Node build step:** Live2D and PixiJS load directly from CDN, so everything runs with just Python and a browser.
+
+Thank you very much, mate!

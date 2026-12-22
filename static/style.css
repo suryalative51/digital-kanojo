@@ -1375,7 +1375,9 @@ body.call-mode #chat-pane,
 body.call-mode #mobile-voice-dock,
 body.call-mode #left-sidebar,
 body.call-mode #sidebar-backdrop,
-body.call-mode #sidebar-toggle-btn {
+body.call-mode #sidebar-toggle-btn,
+body.call-mode .stage-corner-controls,
+body.call-mode .stage-popover {
   display: none !important;
 }
 

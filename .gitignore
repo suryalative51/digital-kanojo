@@ -33,6 +33,7 @@ certs/
 # Project Digital Kanojo data, local models & generated files
 memory.json
 memory.json.tmp
+memory.corrupt.*.json
 models/stt/
 static/models/
 fx_test_*

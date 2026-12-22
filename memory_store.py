@@ -24,6 +24,16 @@ class MemoryStore:
         self.path = Path(path)
         self.items: list[dict] = self._load()
 
+    def _backup_corrupt_file(self) -> None:
+        """Renames a broken memory.json aside once so future saves never erase it."""
+        stamp = datetime.now().strftime("%Y%m%d_%H%M%S_%f")
+        backup_path = self.path.with_name(f"{self.path.stem}.corrupt.{stamp}{self.path.suffix}")
+        try:
+            self.path.replace(backup_path)
+            print(f"[Memory Warning] Backed up corrupt file to '{backup_path}'.")
+        except OSError as exc:
+            print(f"[Memory Warning] Could not back up corrupt file '{self.path}' ({exc}).")
+    
     def _load(self) -> list[dict]:
         if not self.path.exists():
             return []
@@ -33,6 +43,7 @@ class MemoryStore:
                 data = json.load(f)
             if not isinstance(data, list):
                 print(f"[Memory Warning] '{self.path}' is not a JSON list; starting empty.")
+                self._backup_corrupt_file()
                 return []
 
             cleaned: list[dict] = []
@@ -61,7 +72,12 @@ class MemoryStore:
             )
             return cleaned[:MAX_MEMORIES]
 
+        except (json.JSONDecodeError, UnicodeDecodeError) as exc:
+            print(f"[Memory Warning] Corrupt '{self.path}' ({exc}); starting empty.")
+            self._backup_corrupt_file()
+            return []
         except Exception as exc:
+            # Leave file untouched on transient OS/permission errors
             print(f"[Memory Warning] Could not load '{self.path}' ({exc}); starting empty.")
             return []
 

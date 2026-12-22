@@ -62,6 +62,15 @@ let isSessionMutationPending = false;
 let isRecording = false;
 let isSpeaking = false;
 let chatRequestVersion = 0;
+let activeChatController = null;
+const CHAT_TIMEOUT_MS = 65000; // Covers backend 45s LLM + 15s TTS + small network buffer
+
+function abortPendingChat() {
+  if (activeChatController) {
+    activeChatController.abort();
+    activeChatController = null;
+  }
+}
 
 let currentAudio = null;
 let currentAudioUrl = null;
@@ -103,10 +112,13 @@ function updateTtsLangButton(langKey) {
 }
 
 ttsLangToggleBtn.addEventListener("click", async () => {
+  // Block switching mid-dictation or mid-reply so spoken turns are never swallowed
   if (
     isProcessing ||
     isChangingTtsLang ||
     isSessionMutationPending ||
+    isRecording ||
+    isStartingMic ||
     !ttsLanguageKeys.length
   )
     return;
@@ -115,6 +127,9 @@ ttsLangToggleBtn.addEventListener("click", async () => {
 
   isChangingTtsLang = true;
   ttsLangToggleBtn.disabled = true;
+  micBtn.disabled = true;
+  mobileMicBtn.disabled = true;
+  closeFlushingSocket(); // Drop any stale flush from the previous language
   stopCurrentAudio();
   try {
     const res = await fetch("/api/tts-language", {
@@ -132,7 +147,10 @@ ttsLangToggleBtn.addEventListener("click", async () => {
     alert("Language switch failed: " + err.message);
   } finally {
     isChangingTtsLang = false;
-    ttsLangToggleBtn.disabled = isProcessing || isSessionMutationPending;
+    const lock = isProcessing || isSessionMutationPending;
+    micBtn.disabled = lock;
+    mobileMicBtn.disabled = lock;
+    ttsLangToggleBtn.disabled = lock || isRecording || isStartingMic;
   }
 });
 
@@ -229,10 +247,10 @@ function setUIState(locked, statusLabel) {
   isProcessing = locked;
   userInput.disabled = locked || isSessionMutationPending;
   sendBtn.disabled = locked || isSessionMutationPending;
-  micBtn.disabled = locked || isSessionMutationPending;
-  mobileMicBtn.disabled = locked || isSessionMutationPending;
-  ttsLangToggleBtn.disabled =
-    locked || isChangingTtsLang || isSessionMutationPending;
+  const micLocked = locked || isSessionMutationPending || isChangingTtsLang;
+  micBtn.disabled = micLocked;
+  mobileMicBtn.disabled = micLocked;
+  ttsLangToggleBtn.disabled = micLocked || isRecording || isStartingMic;
   statusText.textContent = statusLabel;
   statusOrb.classList.toggle("busy", locked);
 
@@ -427,11 +445,20 @@ async function sendMessageToBackend(messageText) {
   userInput.value = "";
   setUIState(true, "Thinking...");
 
+  const controller = new AbortController();
+  activeChatController = controller;
+  let timedOut = false;
+  const fetchTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, CHAT_TIMEOUT_MS);
+
   try {
     const response = await fetch("/api/chat", {
       method: "POST",
       headers: { "Content-Type": "application/json" },
       body: JSON.stringify({ message: trimmed }),
+      signal: controller.signal,
     });
 
     const data = await response.json();
@@ -449,9 +476,18 @@ async function sendMessageToBackend(messageText) {
     }
     if (data.audio_base64) playBase64Audio(data.audio_base64, data.audio_mime);
   } catch (error) {
-    appendMessage("Error: " + error.message, "ai");
+    // Ignore errors from requests superseded by Reset or Import
+    if (requestVersion !== chatRequestVersion) return;
+    const errMsg = timedOut
+      ? "Error: Request timed out. Please try again."
+      : "Error: " + error.message;
+    appendMessage(errMsg, "ai");
+    if (window.updateCallSubtitle)
+      window.updateCallSubtitle(errMsg, "assistant");
   } finally {
+    clearTimeout(fetchTimer);
     if (requestVersion === chatRequestVersion) {
+      activeChatController = null;
       setUIState(false, "Online");
       if (window.innerWidth > 820) userInput.focus();
     }
@@ -481,6 +517,7 @@ resetChatBtn.addEventListener("click", async () => {
     if (!res.ok) throw new Error("Failed to reset chat on server.");
 
     chatRequestVersion++;
+    abortPendingChat();
     chatBox.innerHTML = "";
     appendMessage(
       "Chat cleared! Let's start fresh—what's on your mind?",
@@ -579,6 +616,24 @@ importChatInput.addEventListener("change", async () => {
 // 9. UNIVERSAL 16kHz WEBSOCKET MICROPHONE (SenseVoiceSmall + Silero VAD)
 // ---------------------------------------------------------------------------
 let sttSocket = null;
+let flushingSocket = null;
+let flushCloseTimer = null;
+const STT_FLUSH_TIMEOUT_MS = 4000; // Fallback cap if backend never sends "flushed"
+
+function closeFlushingSocket(targetSocket = flushingSocket) {
+  if (!targetSocket) return;
+  if (targetSocket === flushingSocket) {
+    flushingSocket = null;
+    if (flushCloseTimer !== null) {
+      clearTimeout(flushCloseTimer);
+      flushCloseTimer = null;
+    }
+  }
+  if (targetSocket.readyState < WebSocket.CLOSING) {
+    targetSocket.close();
+  }
+}
+
 let isStartingMic = false;
 let micAudioCtx = null;
 let micMediaStream = null;
@@ -621,6 +676,8 @@ function stopMicStream(flushRemaining = false) {
   micMeterContainer.classList.add("hidden");
   if (!isProcessing) mobileListeningPill.classList.add("hidden");
   userInput.placeholder = "Type or click the mic to talk...";
+  ttsLangToggleBtn.disabled =
+    isProcessing || isChangingTtsLang || isSessionMutationPending;
 
   if (micProcessorNode) {
     micProcessorNode.disconnect();
@@ -640,35 +697,43 @@ function stopMicStream(flushRemaining = false) {
     micMediaStream = null;
   }
 
-  if (sttSocket) {
-    if (flushRemaining && sttSocket.readyState === WebSocket.OPEN) {
+  if (flushRemaining && sttSocket && sttSocket.readyState === WebSocket.OPEN) {
+    closeFlushingSocket(); // Ensure only one flushing socket ever lives at a time
+    const socketToFlush = sttSocket;
+    sttSocket = null;
+    flushingSocket = socketToFlush;
+    try {
+      socketToFlush.send("flush");
+      // Waits for server {"type": "flushed"}; timer prevents leaked sockets on drop
+      flushCloseTimer = setTimeout(() => {
+        closeFlushingSocket(socketToFlush);
+      }, STT_FLUSH_TIMEOUT_MS);
+    } catch (error) {
+      console.warn("[STT Flush Error]", error);
+      closeFlushingSocket(socketToFlush);
+    }
+  } else {
+    if (sttSocket) {
       const socketToClose = sttSocket;
-      sttSocket = null;
-      try {
-        socketToClose.send("flush");
-        setTimeout(() => {
-          if (socketToClose.readyState < WebSocket.CLOSING) {
-            socketToClose.close();
-          }
-        }, 400);
-      } catch (error) {
-        console.warn("[STT Flush Error]", error);
-        socketToClose.close();
-      }
-    } else {
-      const socketToClose = sttSocket;
-      sttSocket = null;
+      sttSocket = null; // Null before closing so onclose treats it as superseded
       if (socketToClose.readyState < WebSocket.CLOSING) {
         socketToClose.close();
       }
     }
+    closeFlushingSocket();
   }
 
   if (!isProcessing) statusText.textContent = "Online";
 }
 
 async function startMicStream() {
-  if (isProcessing || isSessionMutationPending || isRecording || isStartingMic)
+  if (
+    isProcessing ||
+    isChangingTtsLang ||
+    isSessionMutationPending ||
+    isRecording ||
+    isStartingMic
+  )
     return;
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
@@ -677,6 +742,8 @@ async function startMicStream() {
   }
 
   isStartingMic = true;
+  ttsLangToggleBtn.disabled = true;
+  closeFlushingSocket(); // Abandon any lingering flush before opening a new mic session
 
   try {
     ensurePlaybackAnalyser(); // Unlocks mobile audio playback on mic tap gesture
@@ -690,15 +757,24 @@ async function startMicStream() {
     socket.binaryType = "arraybuffer";
 
     socket.onmessage = (event) => {
+      // Ignore late events from superseded sockets
+      if (socket !== sttSocket && socket !== flushingSocket) return;
       try {
         const payload = JSON.parse(event.data);
+        if (payload.type === "flushed") {
+          closeFlushingSocket(socket);
+          return;
+        }
         if (payload.type === "final" && payload.text) {
           const spokenText = payload.text.trim();
-          if (spokenText) {
-            userInput.value = spokenText;
-            stopMicStream(false);
-            sendMessageToBackend(spokenText);
+          if (!spokenText) return;
+          if (isProcessing || isChangingTtsLang || isSessionMutationPending) {
+            closeFlushingSocket(socket);
+            return;
           }
+          userInput.value = spokenText;
+          stopMicStream(false);
+          sendMessageToBackend(spokenText);
         }
       } catch (err) {
         console.error("[STT Message Parse Error]", err);
@@ -712,16 +788,24 @@ async function startMicStream() {
         resolve();
       };
       socket.onerror = () => {
-        if (socketOpened) stopMicStream(false);
-        else
+        if (!socketOpened) {
           reject(new Error("Speech recognition WebSocket failed to connect."));
+        } else if (sttSocket === socket) {
+          stopMicStream(false);
+        } else if (flushingSocket === socket) {
+          closeFlushingSocket(socket);
+        }
       };
       socket.onclose = () => {
-        if (socketOpened) stopMicStream(false);
-        else
+        if (!socketOpened) {
           reject(
             new Error("Speech recognition WebSocket closed before connecting.")
           );
+        } else if (sttSocket === socket) {
+          stopMicStream(false);
+        } else if (flushingSocket === socket) {
+          closeFlushingSocket(socket);
+        }
       };
     });
 
@@ -786,11 +870,22 @@ async function startMicStream() {
     );
   } finally {
     isStartingMic = false;
+    ttsLangToggleBtn.disabled =
+      isProcessing ||
+      isChangingTtsLang ||
+      isSessionMutationPending ||
+      isRecording;
   }
 }
 
 function toggleMicrophone() {
-  if (isProcessing || isSessionMutationPending || isStartingMic) return;
+  if (
+    isProcessing ||
+    isChangingTtsLang ||
+    isSessionMutationPending ||
+    isStartingMic
+  )
+    return;
   if (isRecording) {
     stopMicStream(true);
   } else {

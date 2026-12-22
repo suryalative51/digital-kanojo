@@ -521,6 +521,10 @@
     if (sidebarToggleBtn) {
       sidebarToggleBtn.setAttribute("aria-expanded", "false");
     }
+    // Close any open Expressions or Stage Settings popovers before hiding them
+    if (typeof closeStagePopovers === "function") {
+      closeStagePopovers();
+    }
 
     if (callCharName) {
       callCharName.textContent =
