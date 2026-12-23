@@ -249,6 +249,273 @@
   loadMemories();
 
   // ======================================================================
+  // 2B. MULTI-SLOT DIARY / SESSION RECAP (backed by journal.json)
+  // ======================================================================
+  const journalCount = document.getElementById("journal-count");
+  const journalRecapBtn = document.getElementById("journal-recap-btn");
+  const journalWriteBtn = document.getElementById("journal-write-btn");
+  const journalEditor = document.getElementById("journal-editor");
+  const journalTitleInput = document.getElementById("journal-title-input");
+  const journalSummaryInput = document.getElementById("journal-summary-input");
+  const journalSaveBtn = document.getElementById("journal-save-btn");
+  const journalCancelBtn = document.getElementById("journal-cancel-btn");
+  const journalStatus = document.getElementById("journal-status");
+  const journalList = document.getElementById("journal-list");
+
+  let journalMaxItems = 20;
+  let journalMaxPrompt = 3;
+  let journalBusy = false;
+  let editingJournalId = null;
+  let journalStatusTimer = null;
+
+  function setJournalStatus(msg, clearMs = 3500) {
+    if (!journalStatus) return;
+    journalStatus.textContent = msg || "";
+    if (journalStatusTimer) {
+      clearTimeout(journalStatusTimer);
+      journalStatusTimer = null;
+    }
+    if (msg && clearMs > 0) {
+      journalStatusTimer = setTimeout(() => {
+        journalStatus.textContent = "";
+      }, clearMs);
+    }
+  }
+
+  function setJournalBusy(busy) {
+    journalBusy = busy;
+    if (journalRecapBtn) journalRecapBtn.disabled = busy;
+    if (journalSaveBtn) journalSaveBtn.disabled = busy;
+  }
+
+  function openJournalEditor(entry = null) {
+    if (!journalEditor) return;
+    editingJournalId = entry ? entry.id : null;
+    if (journalTitleInput) journalTitleInput.value = entry ? entry.title : "";
+    if (journalSummaryInput)
+      journalSummaryInput.value = entry ? entry.summary : "";
+    if (journalSaveBtn) journalSaveBtn.textContent = entry ? "Update" : "Save";
+    journalEditor.classList.remove("hidden");
+    if (journalWriteBtn) journalWriteBtn.setAttribute("aria-expanded", "true");
+    if (journalSummaryInput) journalSummaryInput.focus();
+  }
+
+  function closeJournalEditor() {
+    editingJournalId = null;
+    if (journalEditor) journalEditor.classList.add("hidden");
+    if (journalWriteBtn) journalWriteBtn.setAttribute("aria-expanded", "false");
+    if (journalTitleInput) journalTitleInput.value = "";
+    if (journalSummaryInput) journalSummaryInput.value = "";
+  }
+
+  function renderJournal(entries) {
+    if (!journalList || !journalCount) return;
+    const list = Array.isArray(entries) ? entries : [];
+    journalCount.textContent =
+      list.length > journalMaxPrompt
+        ? `${list.length}/${journalMaxItems} (top ${journalMaxPrompt})`
+        : `${list.length}/${journalMaxItems}`;
+
+    journalList.innerHTML = "";
+    if (list.length === 0) {
+      const empty = document.createElement("li");
+      empty.className = "memory-empty";
+      empty.textContent = "No saved recaps yet.";
+      journalList.appendChild(empty);
+      return;
+    }
+
+    for (const entry of list) {
+      const li = document.createElement("li");
+      li.className = entry.pinned
+        ? "memory-item journal-item pinned"
+        : "memory-item journal-item";
+
+      const body = document.createElement("div");
+      body.className = "journal-body";
+
+      const meta = document.createElement("div");
+      meta.className = "journal-meta";
+      const dateStr = String(entry.created_at || "").slice(0, 10);
+      meta.textContent = dateStr ? `${dateStr} · ${entry.title}` : entry.title;
+
+      const summary = document.createElement("div");
+      summary.className = "journal-summary";
+      summary.textContent = entry.summary; // XSS-safe text rendering
+
+      body.appendChild(meta);
+      body.appendChild(summary);
+
+      const actions = document.createElement("div");
+      actions.className = "memory-actions journal-actions";
+
+      const pinBtn = document.createElement("button");
+      pinBtn.type = "button";
+      pinBtn.className = entry.pinned
+        ? "memory-icon-btn is-pinned"
+        : "memory-icon-btn";
+      pinBtn.title = entry.pinned ? "Unpin recap" : "Pin recap";
+      pinBtn.setAttribute("aria-label", pinBtn.title);
+      pinBtn.textContent = entry.pinned ? "★" : "☆";
+      pinBtn.addEventListener("click", () =>
+        togglePinJournal(entry.id, !entry.pinned)
+      );
+
+      const editBtn = document.createElement("button");
+      editBtn.type = "button";
+      editBtn.className = "memory-icon-btn";
+      editBtn.title = "Edit recap";
+      editBtn.setAttribute("aria-label", "Edit recap");
+      editBtn.textContent = "✎";
+      editBtn.addEventListener("click", () => openJournalEditor(entry));
+
+      const delBtn = document.createElement("button");
+      delBtn.type = "button";
+      delBtn.className = "memory-icon-btn is-delete";
+      delBtn.title = "Delete recap";
+      delBtn.setAttribute("aria-label", "Delete recap");
+      delBtn.textContent = "×";
+      delBtn.addEventListener("click", () => removeJournal(entry.id));
+
+      actions.appendChild(pinBtn);
+      actions.appendChild(editBtn);
+      actions.appendChild(delBtn);
+      li.appendChild(body);
+      li.appendChild(actions);
+      journalList.appendChild(li);
+    }
+  }
+
+  async function loadJournal() {
+    if (!journalList) return;
+    try {
+      const res = await fetch("/api/journal");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to load diary.");
+      journalMaxItems = data.max_items || 20;
+      journalMaxPrompt = data.max_prompt_items || 3;
+      renderJournal(data.entries);
+    } catch (err) {
+      setJournalStatus(err.message, 4500);
+    }
+  }
+
+  async function recapCurrentSession() {
+    if (journalBusy) return;
+    setJournalBusy(true);
+    setJournalStatus("Summarizing chat, might take some time...", 0);
+    try {
+      const res = await fetch("/api/journal/recap", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not summarize chat.");
+      renderJournal(data.entries);
+      setJournalStatus("Recap saved!", 2200);
+    } catch (err) {
+      setJournalStatus(err.message, 4500);
+    } finally {
+      setJournalBusy(false);
+    }
+  }
+
+  async function saveManualJournal() {
+    if (journalBusy || !journalSummaryInput) return;
+    const title = (journalTitleInput?.value || "").trim();
+    const summary = journalSummaryInput.value.trim();
+    if (!summary) {
+      setJournalStatus("Write a short summary first.", 2500);
+      return;
+    }
+
+    const isEdit = Boolean(editingJournalId);
+    const url = isEdit
+      ? `/api/journal/${encodeURIComponent(editingJournalId)}`
+      : "/api/journal";
+    const payload = isEdit
+      ? { title: title || "Saved Session", summary }
+      : { title, summary, pinned: false };
+
+    setJournalBusy(true);
+    try {
+      const res = await fetch(url, {
+        method: isEdit ? "PATCH" : "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok)
+        throw new Error(data.detail || "Could not save diary entry.");
+      renderJournal(data.entries);
+      closeJournalEditor();
+      setJournalStatus(isEdit ? "Updated!" : "Saved!", 1800);
+    } catch (err) {
+      setJournalStatus(err.message, 4500);
+    } finally {
+      setJournalBusy(false);
+    }
+  }
+
+  async function togglePinJournal(id, nextPinned) {
+    if (journalBusy) return;
+    setJournalBusy(true);
+    try {
+      const res = await fetch(`/api/journal/${encodeURIComponent(id)}`, {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ pinned: nextPinned }),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not update recap.");
+      renderJournal(data.entries);
+    } catch (err) {
+      setJournalStatus(err.message, 4000);
+    } finally {
+      setJournalBusy(false);
+    }
+  }
+
+  async function removeJournal(id) {
+    if (journalBusy) return;
+    if (!confirm("Delete this diary entry?")) return;
+    setJournalBusy(true);
+    try {
+      const res = await fetch(`/api/journal/${encodeURIComponent(id)}`, {
+        method: "DELETE",
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Could not delete recap.");
+      if (editingJournalId === id) closeJournalEditor();
+      renderJournal(data.entries);
+      setJournalStatus("Deleted.", 1500);
+    } catch (err) {
+      setJournalStatus(err.message, 4000);
+    } finally {
+      setJournalBusy(false);
+    }
+  }
+
+  if (journalRecapBtn)
+    journalRecapBtn.addEventListener("click", recapCurrentSession);
+  if (journalWriteBtn) {
+    journalWriteBtn.addEventListener("click", () => {
+      if (
+        journalEditor &&
+        !journalEditor.classList.contains("hidden") &&
+        !editingJournalId
+      ) {
+        closeJournalEditor();
+      } else {
+        openJournalEditor(null);
+      }
+    });
+  }
+  if (journalSaveBtn)
+    journalSaveBtn.addEventListener("click", saveManualJournal);
+  if (journalCancelBtn)
+    journalCancelBtn.addEventListener("click", closeJournalEditor);
+
+  loadJournal();
+
+  // ======================================================================
   // 3. DISTRACTION-FREE CALL MODE + VISUALIZER
   // ======================================================================
   const callModeBtn = document.getElementById("call-mode-btn");
@@ -498,12 +765,13 @@
       callSubtitle.textContent !== "Tap the mic to start talking."
     )
       return;
-    const bubbles = document.querySelectorAll(
-      "#chat-messages .msg, #chat-pane .message"
-    );
+    const bubbles = document.querySelectorAll("#chat-pane .message");
     if (bubbles.length > 0) {
-      const lastText = bubbles[bubbles.length - 1].textContent?.trim();
-      if (lastText) updateCallSubtitle(lastText, "assistant");
+      const last = bubbles[bubbles.length - 1];
+      const textEl = last.querySelector(".message-text");
+      const lastText = (textEl ? textEl.textContent : last.textContent)?.trim();
+      const role = last.classList.contains("user-msg") ? "user" : "assistant";
+      if (lastText) updateCallSubtitle(lastText, role);
     }
   }
 

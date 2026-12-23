@@ -38,3 +38,6 @@ models/stt/
 static/models/
 fx_test_*
 *_chat_*.txt
+journal.json
+journal.json.tmp
+journal.corrupt.*.json

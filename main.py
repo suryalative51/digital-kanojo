@@ -2,6 +2,9 @@ import asyncio
 import base64
 import json
 import re
+import sys
+import time
+import uuid
 from contextlib import asynccontextmanager
 from datetime import datetime
 from pathlib import Path
@@ -19,13 +22,23 @@ from pydantic import BaseModel, create_model
 
 from character_config import (
     ACTIVE_TTS_LANGUAGE,
+    DEBUG_LLM_LOGS,
     TTS_PRESETS,
+    VOICE_TONE_LIMITS,
+    VOICE_TONE_PRESETS,
     get_active_model_config,
     get_active_provider_config,
 )
 from stt_engine import SenseVoiceEngine
 from voice_fx import VoiceFXProcessor
 from memory_store import MAX_MEMORIES, MAX_MEMORY_LENGTH, MAX_PROMPT_MEMORIES, MemoryStore
+from journal_store import (
+    MAX_ENTRIES as MAX_JOURNAL_ENTRIES,
+    MAX_PROMPT_ENTRIES as MAX_JOURNAL_PROMPT_ENTRIES,
+    MAX_SUMMARY_LENGTH as MAX_JOURNAL_SUMMARY_LENGTH,
+    MAX_TITLE_LENGTH as MAX_JOURNAL_TITLE_LENGTH,
+    JournalStore,
+)
 
 # ---------------------------------------------------------------------------
 # 1. ENVIRONMENT & CONFIG LOADING
@@ -51,6 +64,19 @@ if "Neutral" not in ALLOWED_EXPRESSIONS:
 expression_rules_text = "\n".join(
     f'- "{name}" when {desc}' for name, desc in EXPRESSION_MAP.items()
 )
+
+ALLOWED_TONES: list[str] = list(VOICE_TONE_PRESETS.keys()) or ["neutral"]
+if "neutral" not in ALLOWED_TONES:
+    ALLOWED_TONES.insert(0, "neutral")
+
+tone_rules_text = "\n".join(
+    f'- "{name}" when {cfg["desc"]}' for name, cfg in VOICE_TONE_PRESETS.items()
+)
+
+
+def make_msg_id() -> str:
+    """Short unique ID tying each UI bubble directly to conversation_history."""
+    return uuid.uuid4().hex[:8]
 
 if ACTIVE_TTS_LANGUAGE not in TTS_PRESETS:
     raise ValueError(f"ACTIVE_TTS_LANGUAGE '{ACTIVE_TTS_LANGUAGE}' not found in TTS_PRESETS.")
@@ -125,6 +151,7 @@ def build_system_prompts(
     lang_key: str,
     memories: list[dict] | None = None,
     time_info: dict | None = None,
+    journal_entries: list[dict] | None = None,
 ) -> tuple[str, str]:
     shared_prefix = [MODEL_CFG["persona"].strip()]
 
@@ -132,18 +159,24 @@ def build_system_prompts(
     if lang_note:
         shared_prefix.append(lang_note)
 
-    # Format core memories once instead of duplicating work across prompts
+    # Format core memories and top diary slots once per turn
     shared_suffix: list[str] = []
     memory_block = memory_store.format_for_prompt(memories) if "memory_store" in globals() else ""
     if memory_block:
         shared_suffix.append(memory_block)
 
+    journal_block = journal_store.format_for_prompt(journal_entries) if "journal_store" in globals() else ""
+    if journal_block:
+        shared_suffix.append(journal_block)
+
     shared_suffix.append(
         "For every reply, choose the single facial expression that best fits your tone:\n"
-        f"{expression_rules_text}"
+        f"{expression_rules_text}\n\n"
+        "Also choose the single vocal tone that best fits how your line sounds out loud:\n"
+        f"{tone_rules_text}"
     )
 
-    # Gemini gets stable period-level time so its stateful chat session isn't rebuilt every minute
+    # Gemini gets stable period-level time so its stateful session isn't rebuilt every minute
     gemini_sections = list(shared_prefix)
     if time_info and time_info.get("stable_prompt_block"):
         gemini_sections.append(time_info["stable_prompt_block"])
@@ -159,9 +192,10 @@ def build_system_prompts(
     openai_prompt = (
         f"{openai_base}\n\n"
         "CRITICAL OUTPUT FORMAT:\n"
-        "Respond ONLY with a valid JSON object containing exactly these two keys:\n"
-        '{"reply": "your spoken dialogue here", "expression": "ExactExpressionName"}\n'
+        "Respond ONLY with a valid JSON object containing exactly these three keys:\n"
+        '{"reply": "your spoken dialogue here", "expression": "ExactExpressionName", "tone": "exact_tone_name"}\n'
         f"Allowed expression values: {', '.join(json.dumps(e) for e in ALLOWED_EXPRESSIONS)}.\n"
+        f"Allowed tone values: {', '.join(json.dumps(t) for t in ALLOWED_TONES)}.\n"
         "Do not wrap the JSON in extra commentary or markdown."
     )
     return gemini_prompt, openai_prompt
@@ -185,12 +219,18 @@ def sanitize_expression(expr_name: str | None) -> str:
             return lower_map[expr_name.strip().lower()]
     return "Neutral"
 
+def sanitize_tone(tone_name: str | None) -> str:
+    if isinstance(tone_name, str):
+        candidate = tone_name.strip().lower()
+        if candidate in VOICE_TONE_PRESETS:
+            return candidate
+    return "neutral"
 
-def _extract_reply_from_obj(data: object) -> tuple[str, str] | None:
+
+def _extract_reply_from_obj(data: object) -> tuple[str, str, str] | None:
     if not isinstance(data, dict) or "reply" not in data:
         return None
     raw_reply = data.get("reply")
-    # Reject null/bool/nested objects instead of turning them into literal "None" or "{...}"
     if isinstance(raw_reply, str):
         reply_text = raw_reply.strip()
     elif isinstance(raw_reply, (int, float)) and not isinstance(raw_reply, bool):
@@ -199,14 +239,16 @@ def _extract_reply_from_obj(data: object) -> tuple[str, str] | None:
         reply_text = ""
 
     raw_expr = data.get("expression")
+    raw_tone = data.get("tone")
     expr_name = sanitize_expression(raw_expr if isinstance(raw_expr, str) else None)
-    return reply_text, expr_name
+    tone_name = sanitize_tone(raw_tone if isinstance(raw_tone, str) else None)
+    return reply_text, expr_name, tone_name
 
 
-def parse_llm_json_reply(raw_text: str) -> tuple[str, str]:
+def parse_llm_json_reply(raw_text: str) -> tuple[str, str, str]:
     """
-    Safely parses {"reply": "...", "expression": "..."} from any LLM.
-    Returns ("", expr) when "reply" is null/invalid so callers reject it cleanly.
+    Safely parses {"reply", "expression", "tone"} from any LLM.
+    Returns ("", expr, tone) when "reply" is null/invalid so callers reject it cleanly.
     """
     cleaned = THINK_TAG_RE.sub("", raw_text or "").strip()
     cleaned = CODE_FENCE_RE.sub("", cleaned).strip()
@@ -227,9 +269,7 @@ def parse_llm_json_reply(raw_text: str) -> tuple[str, str]:
         except (json.JSONDecodeError, TypeError):
             pass
 
-    # Fallback: treat raw text as spoken dialogue
-    return cleaned, "Neutral"
-
+    return cleaned, "Neutral", "neutral"
 
 def build_expression_literal(names: list[str]):
     if len(names) == 1:
@@ -238,10 +278,17 @@ def build_expression_literal(names: list[str]):
 
 
 ExpressionLiteral = build_expression_literal(ALLOWED_EXPRESSIONS)
+ToneLiteral = build_expression_literal(ALLOWED_TONES)
 ChatReplySchema = create_model(
     "ChatReplySchema",
     reply=(str, ...),
     expression=(ExpressionLiteral, "Neutral"),
+    tone=(ToneLiteral, "neutral"),
+)
+JournalRecapSchema = create_model(
+    "JournalRecapSchema",
+    title=(str, ...),
+    summary=(str, ...),
 )
 
 
@@ -256,7 +303,11 @@ def build_gemini_history_contents(messages: list[dict]) -> list[types.Content]:
             part_text = item["text"]
         else:
             part_text = json.dumps(
-                {"reply": item["text"], "expression": sanitize_expression(item.get("expression"))},
+                {
+                    "reply": item["text"],
+                    "expression": sanitize_expression(item.get("expression")),
+                    "tone": sanitize_tone(item.get("tone")),
+                },
                 ensure_ascii=False,
             )
 
@@ -271,6 +322,7 @@ def build_gemini_history_contents(messages: list[dict]) -> list[types.Content]:
                 prev_json = json.loads(contents[-1].parts[0].text)
                 prev_json["reply"] = f"{prev_json['reply']} {item['text']}".strip()
                 prev_json["expression"] = sanitize_expression(item.get("expression"))
+                prev_json["tone"] = sanitize_tone(item.get("tone"))
                 contents[-1] = types.Content(
                     role="model",
                     parts=[types.Part.from_text(text=json.dumps(prev_json, ensure_ascii=False))],
@@ -291,7 +343,11 @@ def build_openai_messages(system_prompt: str, history: list[dict], user_text: st
             messages.append({"role": "user", "content": item["text"]})
         else:
             content = json.dumps(
-                {"reply": item["text"], "expression": sanitize_expression(item.get("expression"))},
+                {
+                    "reply": item["text"],
+                    "expression": sanitize_expression(item.get("expression")),
+                    "tone": sanitize_tone(item.get("tone")),
+                },
                 ensure_ascii=False,
             )
             messages.append({"role": "assistant", "content": content})
@@ -299,6 +355,80 @@ def build_openai_messages(system_prompt: str, history: list[dict], user_text: st
     messages.append({"role": "user", "content": user_text})
     return messages
 
+# ---------------------------------------------------------------------------
+# 2B. OPTIONAL CLI DEBUG LOGGER (Controlled by DEBUG_LLM_LOGS)
+# ---------------------------------------------------------------------------
+def _safe_cli_print(text: str) -> None:
+    """Prints immediately to Windows CMD without crashing on JP/emoji characters."""
+    try:
+        print(text, flush=True)
+    except UnicodeEncodeError:
+        enc = sys.stdout.encoding or "utf-8"
+        safe = text.encode(enc, errors="replace").decode(enc, errors="replace")
+        print(safe, flush=True)
+
+
+def _log_llm_request(
+    label: str,
+    provider_name: str,
+    model: str,
+    messages: list[dict],
+    extra: str = "",
+) -> None:
+    """Dumps the full system prompt, history window, and current user input."""
+    if not DEBUG_LLM_LOGS:
+        return
+    header = f"========== LLM REQUEST [{label}] | {provider_name} ({model})"
+    if extra:
+        header += f" | {extra}"
+    header += " =========="
+
+    lines = [header]
+    last_idx = len(messages) - 1
+    for i, msg in enumerate(messages):
+        role = str(msg.get("role", "unknown")).upper()
+        content = str(msg.get("content", ""))
+        if i == 0 and role == "SYSTEM":
+            tag = "[SYSTEM PROMPT: persona + lang + time + memory + diary + rules]"
+        elif i == last_idx and role == "USER":
+            tag = "[USER PROMPT]"
+        else:
+            tag = f"[HISTORY #{i} | {role}]"
+        lines.append(f"\n--- {tag} ---")
+        lines.append(content)
+    lines.append("=" * len(header))
+    _safe_cli_print("\n".join(lines))
+
+
+def _log_llm_response(
+    label: str,
+    provider_name: str,
+    model: str,
+    raw_text: str,
+    elapsed_ms: float,
+    parsed_summary: str = "",
+    usage: dict | None = None,
+    finish_reason: str | None = None,
+) -> None:
+    """Dumps the exact raw LLM reply (before <think>/fence stripping) plus metadata."""
+    if not DEBUG_LLM_LOGS:
+        return
+    meta = [f"{elapsed_ms:.0f} ms"]
+    if finish_reason:
+        meta.append(f"finish={finish_reason}")
+    if isinstance(usage, dict):
+        total = usage.get("total_tokens")
+        if total is not None:
+            meta.append(
+                f"tokens={usage.get('prompt_tokens')}+{usage.get('completion_tokens')}={total}"
+            )
+
+    header = f"---------- LLM RESPONSE [{label}] | {provider_name} ({model}) | {', '.join(meta)} ----------"
+    lines = [header, raw_text if raw_text else "<EMPTY>"]
+    if parsed_summary:
+        lines.append(f"--- [PARSED] {parsed_summary}")
+    lines.append("-" * len(header))
+    _safe_cli_print("\n".join(lines))
 
 # ---------------------------------------------------------------------------
 # 3. MODULAR LLM PROVIDER ADAPTERS
@@ -334,21 +464,127 @@ class GeminiProvider:
         if system_prompt != self.system_prompt:
             self.reset(history_items, system_prompt=system_prompt)
 
-    async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str]:
+    async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str, str]:
         # Prevent overlapping requests from mutating the same stateful Gemini chat session
         async with self._chat_lock:
+            if DEBUG_LLM_LOGS:
+                debug_messages = [{"role": "system", "content": self.system_prompt}]
+                for item in history_snapshot:
+                    if item["role"] == "user":
+                        debug_messages.append({"role": "user", "content": item["text"]})
+                    else:
+                        debug_messages.append({
+                            "role": "assistant",
+                            "content": json.dumps(
+                                {
+                                    "reply": item["text"],
+                                    "expression": sanitize_expression(item.get("expression")),
+                                    "tone": sanitize_tone(item.get("tone")),
+                                },
+                                ensure_ascii=False,
+                            ),
+                        })
+                debug_messages.append({"role": "user", "content": user_text})
+                _log_llm_request(
+                    "CHAT",
+                    "gemini",
+                    self.model,
+                    debug_messages,
+                    extra=f"temp={self.temperature}",
+                )
+
+            t0 = time.perf_counter()
             active_chat = self.chat_session
             response = await active_chat.send_message(user_text)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        try:
+            raw_text = response.text or ""
+        except Exception:
+            raw_text = ""
 
         if response.parsed is not None:
             raw_reply = response.parsed.reply
             reply_text = raw_reply.strip() if isinstance(raw_reply, str) else ""
             raw_expr = response.parsed.expression
+            raw_tone = response.parsed.tone
             expr_name = sanitize_expression(raw_expr if isinstance(raw_expr, str) else None)
-            if not reply_text:
-                raise RuntimeError("LLM returned an empty reply.")
-            return reply_text, expr_name
-        return parse_llm_json_reply(response.text or "")
+            tone_name = sanitize_tone(raw_tone if isinstance(raw_tone, str) else None)
+        else:
+            reply_text, expr_name, tone_name = parse_llm_json_reply(raw_text)
+
+        if DEBUG_LLM_LOGS:
+            usage_info = None
+            um = getattr(response, "usage_metadata", None)
+            if um is not None:
+                usage_info = {
+                    "prompt_tokens": getattr(um, "prompt_token_count", None),
+                    "completion_tokens": getattr(um, "candidates_token_count", None),
+                    "total_tokens": getattr(um, "total_token_count", None),
+                }
+            _log_llm_response(
+                "CHAT",
+                "gemini",
+                self.model,
+                raw_text,
+                elapsed_ms,
+                parsed_summary=f"expr={expr_name} | tone={tone_name} | reply={reply_text!r}",
+                usage=usage_info,
+            )
+
+        if not reply_text:
+            raise RuntimeError("LLM returned an empty reply.")
+        return reply_text, expr_name, tone_name
+
+    async def generate_raw(self, system_prompt: str, user_text: str, max_tokens: int = 300) -> str:
+        """Stateless one-off call (used for diary recaps) so chat_session stays untouched."""
+        if DEBUG_LLM_LOGS:
+            _log_llm_request(
+                "DIARY RECAP",
+                "gemini",
+                self.model,
+                [
+                    {"role": "system", "content": system_prompt},
+                    {"role": "user", "content": user_text},
+                ],
+                extra=f"max_tokens={max_tokens}",
+            )
+
+        t0 = time.perf_counter()
+        response = await self.client.aio.models.generate_content(
+            model=self.model,
+            contents=user_text,
+            config=types.GenerateContentConfig(
+                system_instruction=system_prompt,
+                max_output_tokens=max_tokens,
+                response_mime_type="application/json",
+                response_schema=JournalRecapSchema,
+            ),
+        )
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        try:
+            raw_text = response.text or ""
+        except Exception:
+            raw_text = ""
+        if not raw_text and response.parsed is not None:
+            raw_text = json.dumps(
+                {"title": response.parsed.title, "summary": response.parsed.summary},
+                ensure_ascii=False,
+            )
+
+        if DEBUG_LLM_LOGS:
+            usage_info = None
+            um = getattr(response, "usage_metadata", None)
+            if um is not None:
+                usage_info = {
+                    "prompt_tokens": getattr(um, "prompt_token_count", None),
+                    "completion_tokens": getattr(um, "candidates_token_count", None),
+                    "total_tokens": getattr(um, "total_token_count", None),
+                }
+            _log_llm_response("DIARY RECAP", "gemini", self.model, raw_text, elapsed_ms, usage=usage_info)
+
+        return raw_text
 
     async def close(self) -> None:
         pass
@@ -385,7 +621,7 @@ class OpenAICompatibleProvider:
             json=payload,
         )
 
-    async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str]:
+    async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str, str]:
         messages = build_openai_messages(
             system_prompt=system_prompt,
             history=history_snapshot,
@@ -402,6 +638,17 @@ class OpenAICompatibleProvider:
         if self.use_json_mode:
             payload["response_format"] = {"type": "json_object"}
 
+        # Log before sending so the prompt is still visible if the API times out or errors
+        if DEBUG_LLM_LOGS:
+            _log_llm_request(
+                "CHAT",
+                ACTIVE_PROVIDER_KEY,
+                self.model,
+                messages,
+                extra=f"json_mode={self.use_json_mode}, max_tokens={self.max_tokens}, temp={self.temperature}",
+            )
+
+        t0 = time.perf_counter()
         resp = await self._post_completion(payload)
 
         # Smart fallback: if a model rejects JSON Mode, retry once without response_format
@@ -411,6 +658,7 @@ class OpenAICompatibleProvider:
                 print(f"[LLM Warning] '{self.model}' rejected JSON Mode; retrying plain prompt.")
                 payload.pop("response_format", None)
                 resp = await self._post_completion(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
 
         if resp.status_code >= 400:
             raise RuntimeError(f"LLM API error {resp.status_code}: {resp.text[:300]}")
@@ -423,9 +671,7 @@ class OpenAICompatibleProvider:
             raise RuntimeError("LLM API returned no completion choices.")
 
         choice = choices[0]
-        if choice.get("finish_reason") == "length":
-            raise RuntimeError(f"LLM response was truncated at {self.max_tokens} tokens.")
-
+        finish_reason = choice.get("finish_reason")
         message = choice.get("message")
         if not isinstance(message, dict):
             raise RuntimeError("LLM API returned an invalid completion message.")
@@ -439,10 +685,98 @@ class OpenAICompatibleProvider:
         if not isinstance(raw_content, str):
             raw_content = ""
 
-        reply, expression = parse_llm_json_reply(raw_content)
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+        if finish_reason == "length":
+            _log_llm_response(
+                "CHAT",
+                ACTIVE_PROVIDER_KEY,
+                self.model,
+                raw_content,
+                elapsed_ms,
+                parsed_summary="<TRUNCATED>",
+                usage=usage,
+                finish_reason=finish_reason,
+            )
+            raise RuntimeError(f"LLM response was truncated at {self.max_tokens} tokens.")
+
+        reply, expression, tone = parse_llm_json_reply(raw_content)
+        _log_llm_response(
+            "CHAT",
+            ACTIVE_PROVIDER_KEY,
+            self.model,
+            raw_content,
+            elapsed_ms,
+            parsed_summary=f"expr={expression} | tone={tone} | reply={reply!r}",
+            usage=usage,
+            finish_reason=finish_reason,
+        )
         if not reply:
             raise RuntimeError("LLM API returned an empty or thinking-only response.")
-        return reply, expression
+        return reply, expression, tone
+
+    async def generate_raw(self, system_prompt: str, user_text: str, max_tokens: int = 300) -> str:
+        """Stateless completion reusing the shared HTTPX client (used for diary recaps)."""
+        messages = [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": user_text},
+        ]
+        payload: dict = {
+            "model": self.model,
+            "messages": messages,
+            "temperature": 0.4,
+            "max_tokens": max_tokens,
+        }
+        if self.use_json_mode:
+            payload["response_format"] = {"type": "json_object"}
+
+        if DEBUG_LLM_LOGS:
+            _log_llm_request(
+                "DIARY RECAP",
+                ACTIVE_PROVIDER_KEY,
+                self.model,
+                messages,
+                extra=f"json_mode={self.use_json_mode}, max_tokens={max_tokens}",
+            )
+
+        t0 = time.perf_counter()
+        resp = await self._post_completion(payload)
+        if resp.status_code == 400 and "response_format" in payload:
+            err_lower = resp.text.lower()
+            if any(k in err_lower for k in ("json", "response_format", "unsupported", "couldn't be met")):
+                payload.pop("response_format", None)
+                resp = await self._post_completion(payload)
+        elapsed_ms = (time.perf_counter() - t0) * 1000.0
+
+        if resp.status_code >= 400:
+            raise RuntimeError(f"LLM API error {resp.status_code}: {resp.text[:300]}")
+
+        data = resp.json()
+        choices = data.get("choices") if isinstance(data, dict) else None
+        if not isinstance(choices, list) or not choices or not isinstance(choices[0], dict):
+            raise RuntimeError("LLM API returned no recap choices.")
+        message = choices[0].get("message")
+        if not isinstance(message, dict):
+            raise RuntimeError("LLM API returned an invalid recap message.")
+        raw_content = message.get("content")
+        if isinstance(raw_content, list):
+            raw_content = "".join(
+                part.get("text", "")
+                for part in raw_content
+                if isinstance(part, dict) and isinstance(part.get("text"), str)
+            )
+        raw_text = raw_content if isinstance(raw_content, str) else ""
+
+        usage = data.get("usage") if isinstance(data.get("usage"), dict) else None
+        _log_llm_response(
+            "DIARY RECAP",
+            ACTIVE_PROVIDER_KEY,
+            self.model,
+            raw_text,
+            elapsed_ms,
+            usage=usage,
+            finish_reason=choices[0].get("finish_reason"),
+        )
+        return raw_text
 
     async def close(self) -> None:
         await self.http_client.aclose()
@@ -460,10 +794,12 @@ def create_llm_provider(cfg: dict, system_prompt: str):
 # 4. APP INITIALIZATION & LIFESPAN
 # ---------------------------------------------------------------------------
 memory_store = MemoryStore("memory.json")
+journal_store = JournalStore("journal.json")
 _init_char_prompt, _ = build_system_prompts(
     active_tts_lang,
     memories=memory_store.items,
     time_info=get_time_context(),
+    journal_entries=journal_store.items,
 )
 llm_provider = create_llm_provider(PROVIDER_CFG, _init_char_prompt)
 
@@ -484,6 +820,8 @@ async def lifespan(_app: FastAPI):
     t_ctx = get_time_context()
     print(f"[Time] Local Clock    : {t_ctx['formatted']} ({t_ctx['label']})")
     print(f"[Memory] Loaded       : {len(memory_store.items)}/{MAX_MEMORIES} core memories")
+    print(f"[Journal] Loaded      : {len(journal_store.items)}/{MAX_JOURNAL_ENTRIES} diary entries")
+    print(f"[Debug] LLM CLI Logs  : {'ON' if DEBUG_LLM_LOGS else 'OFF'}")
     yield
     await llm_provider.close()
 
@@ -531,12 +869,64 @@ def clean_text_for_tts(text: str) -> str:
 TTS_TIMEOUT_SECONDS = 15.0  # Keeps a stalled Edge-TTS socket from locking /api/chat indefinitely
 
 
-async def _stream_edge_tts(text: str, preset: dict) -> bytes:
+EDGE_VALUE_RE = re.compile(r"^([+-]?\d+)\s*(%|Hz)$", re.IGNORECASE)
+
+
+def _shift_edge_param(base_val: str, delta: int, unit: str, low: int, high: int) -> str:
+    match = EDGE_VALUE_RE.match(str(base_val or "").strip())
+    base_num = int(match.group(1)) if match else 0
+    clamped = max(low, min(high, base_num + int(delta)))
+    return f"{clamped:+d}{unit}"
+
+
+def resolve_tts_settings(lang_key: str, tone_key: str = "neutral") -> tuple[str, str, str, str, dict]:
+    """Merges universal tone deltas onto the active language preset without mutating config."""
+    preset = TTS_PRESETS[lang_key]
+    tone_cfg = VOICE_TONE_PRESETS.get(sanitize_tone(tone_key), VOICE_TONE_PRESETS["neutral"])
+
+    rate = _shift_edge_param(
+        preset["tts_rate"],
+        tone_cfg.get("rate_delta", 0),
+        "%",
+        VOICE_TONE_LIMITS["rate_min"],
+        VOICE_TONE_LIMITS["rate_max"],
+    )
+    pitch = _shift_edge_param(
+        preset["tts_pitch"],
+        tone_cfg.get("pitch_delta", 0),
+        "Hz",
+        VOICE_TONE_LIMITS["pitch_min"],
+        VOICE_TONE_LIMITS["pitch_max"],
+    )
+    volume = _shift_edge_param(
+        preset.get("tts_volume", "+0%"),
+        tone_cfg.get("volume_delta", 0),
+        "%",
+        VOICE_TONE_LIMITS["volume_min"],
+        VOICE_TONE_LIMITS["volume_max"],
+    )
+
+    fx_cfg = dict(preset["fx"])
+    for key, delta in (tone_cfg.get("fx_delta") or {}).items():
+        if key not in fx_cfg:
+            continue
+        new_val = float(fx_cfg[key]) + float(delta)
+        if key == "comp_ratio":
+            new_val = max(1.0, min(6.0, new_val))
+        elif key == "target_rms_db":
+            new_val = max(-24.0, min(-10.0, new_val))
+        fx_cfg[key] = new_val
+
+    return preset["tts_voice"], rate, pitch, volume, fx_cfg
+
+
+async def _stream_edge_tts(text: str, voice: str, rate: str, pitch: str, volume: str) -> bytes:
     communicate = edge_tts.Communicate(
         text=text,
-        voice=preset["tts_voice"],
-        rate=preset["tts_rate"],
-        pitch=preset["tts_pitch"],
+        voice=voice,
+        rate=rate,
+        pitch=pitch,
+        volume=volume,
     )
     audio_buffer = bytearray()
     async for chunk in communicate.stream():
@@ -545,21 +935,25 @@ async def _stream_edge_tts(text: str, preset: dict) -> bytes:
     return bytes(audio_buffer)
 
 
-async def generate_speech_base64(text: str, lang_key: str) -> tuple[str | None, str]:
+async def generate_speech_base64(
+    text: str,
+    lang_key: str,
+    tone_key: str = "neutral",
+) -> tuple[str | None, str]:
     speakable_text = clean_text_for_tts(text)
     if not speakable_text:
         return None, "audio/mp3"
 
-    preset = TTS_PRESETS[lang_key]
+    voice, rate, pitch, volume, fx_cfg = resolve_tts_settings(lang_key, tone_key)
     try:
         raw_audio = await asyncio.wait_for(
-            _stream_edge_tts(speakable_text, preset),
+            _stream_edge_tts(speakable_text, voice, rate, pitch, volume),
             timeout=TTS_TIMEOUT_SECONDS,
         )
         if not raw_audio:
             return None, "audio/mp3"
 
-        processed_bytes, mime_type = await voice_fx.process(raw_audio, preset["fx"])
+        processed_bytes, mime_type = await voice_fx.process(raw_audio, fx_cfg)
         return base64.b64encode(processed_bytes).decode("utf-8"), mime_type
 
     except asyncio.TimeoutError:
@@ -609,7 +1003,13 @@ def parse_history_from_txt(raw_text: str) -> list[dict]:
         if not text:
             return
         expr = sanitize_expression(current_expr) if current_role == "model" else None
-        parsed.append({"role": current_role, "text": text, "expression": expr})
+        parsed.append({
+            "id": make_msg_id(),
+            "role": current_role,
+            "text": text,
+            "expression": expr,
+            "tone": "neutral" if current_role == "model" else None,
+        })
 
     for line in raw_text.splitlines():
         match = MARKER_REGEX.match(line.strip())
@@ -668,29 +1068,49 @@ async def chat(request: ChatRequest):
             active_lang,
             memories=memory_store.items,
             time_info=get_time_context(),
+            journal_entries=journal_store.items,
         )
         llm_provider.sync_system_prompt(history_snapshot, char_prompt)
 
     try:
-        reply_text, expr_name = await llm_provider.generate(user_text, history_snapshot, openai_prompt)
+        reply_text, expr_name, tone_name = await llm_provider.generate(
+            user_text, history_snapshot, openai_prompt
+        )
         reply_text = reply_text.strip()
         if not reply_text:
             raise RuntimeError("LLM returned an empty reply.")
 
+        user_msg_id = make_msg_id()
+        reply_msg_id = make_msg_id()
         async with session_lock:
             if session_version == start_version:
-                conversation_history.append({"role": "user", "text": user_text, "expression": None})
-                conversation_history.append({"role": "model", "text": reply_text, "expression": expr_name})
+                conversation_history.append({
+                    "id": user_msg_id,
+                    "role": "user",
+                    "text": user_text,
+                    "expression": None,
+                    "tone": None,
+                })
+                conversation_history.append({
+                    "id": reply_msg_id,
+                    "role": "model",
+                    "text": reply_text,
+                    "expression": expr_name,
+                    "tone": tone_name,
+                })
             else:
                 return {"stale": True}
 
-        audio_base64, audio_mime = await generate_speech_base64(reply_text, active_lang)
+        audio_base64, audio_mime = await generate_speech_base64(reply_text, active_lang, tone_name)
         async with session_lock:
             if session_version != start_version:
                 return {"stale": True}
         return {
             "reply": reply_text,
             "expression": expr_name,
+            "tone": tone_name,
+            "user_msg_id": user_msg_id,
+            "reply_msg_id": reply_msg_id,
             "audio_base64": audio_base64,
             "audio_mime": audio_mime,
         }
@@ -708,6 +1128,20 @@ async def reset_chat():
         conversation_history = []
         llm_provider.reset(None)
     return {"status": "ok"}
+
+@app.delete("/api/chat/messages/{msg_id}")
+async def delete_chat_message(msg_id: str):
+    """Deletes one message from backend history and resyncs stateful Gemini sessions."""
+    global conversation_history, session_version
+    async with session_lock:
+        idx = next((i for i, item in enumerate(conversation_history) if item.get("id") == msg_id), None)
+        if idx is None:
+            raise HTTPException(status_code=404, detail="Message not found.")
+        session_version += 1
+        conversation_history.pop(idx)
+        llm_provider.reset(list(conversation_history))
+        remaining = len(conversation_history)
+    return {"status": "ok", "deleted_id": msg_id, "count": remaining}
 
 class TtsLanguageRequest(BaseModel):
     language: str
@@ -731,6 +1165,7 @@ async def set_tts_language(request: TtsLanguageRequest):
             lang_key,
             memories=memory_store.items,
             time_info=get_time_context(),
+            journal_entries=journal_store.items
         )
         llm_provider.reset(list(conversation_history), system_prompt=char_prompt)
 
@@ -794,6 +1229,134 @@ async def delete_memory(memory_id: str):
     if items is None:
         raise HTTPException(status_code=404, detail="Memory not found.")
     return {"status": "ok", "memories": items}
+
+class JournalCreateRequest(BaseModel):
+    title: str = ""
+    summary: str
+    pinned: bool = False
+
+
+class JournalUpdateRequest(BaseModel):
+    title: str | None = None
+    summary: str | None = None
+    pinned: bool | None = None
+
+
+def _parse_recap_output(raw_text: str) -> tuple[str, str]:
+    cleaned = THINK_TAG_RE.sub("", raw_text or "").strip()
+    cleaned = CODE_FENCE_RE.sub("", cleaned).strip()
+    fallback_title = datetime.now().strftime("%b %d Session")
+
+    for candidate in (cleaned, (JSON_OBJECT_RE.search(cleaned).group(0) if JSON_OBJECT_RE.search(cleaned) else "")):
+        if not candidate:
+            continue
+        try:
+            data = json.loads(candidate)
+            if isinstance(data, dict) and isinstance(data.get("summary"), str):
+                title = str(data.get("title") or fallback_title).strip() or fallback_title
+                summary = data["summary"].strip()
+                if summary:
+                    return title[:MAX_JOURNAL_TITLE_LENGTH], summary[:MAX_JOURNAL_SUMMARY_LENGTH]
+        except (json.JSONDecodeError, TypeError):
+            pass
+
+    return fallback_title, " ".join(cleaned.split())[:MAX_JOURNAL_SUMMARY_LENGTH]
+
+
+@app.get("/api/journal")
+async def list_journal():
+    async with session_lock:
+        entries = journal_store.get_sorted()
+    return {
+        "entries": entries,
+        "max_items": MAX_JOURNAL_ENTRIES,
+        "max_title_length": MAX_JOURNAL_TITLE_LENGTH,
+        "max_summary_length": MAX_JOURNAL_SUMMARY_LENGTH,
+        "max_prompt_items": MAX_JOURNAL_PROMPT_ENTRIES,
+    }
+
+
+@app.post("/api/journal")
+async def create_journal_entry(request: JournalCreateRequest):
+    try:
+        async with session_lock:
+            entry, entries = journal_store.add(request.title, request.summary, pinned=request.pinned)
+        return {"status": "ok", "entry": entry, "entries": entries}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/journal/recap")
+async def recap_current_chat():
+    """Summarizes the current chat session into one compact diary slot."""
+    async with session_lock:
+        snapshot = list(conversation_history[-24:])
+        if len(journal_store.items) >= MAX_JOURNAL_ENTRIES:
+            raise HTTPException(
+                status_code=400,
+                detail=f"Diary is full ({MAX_JOURNAL_ENTRIES} max). Delete an old entry first.",
+            )
+
+    if not snapshot:
+        raise HTTPException(
+            status_code=400,
+            detail="Chat history is empty—talk a bit before saving a recap.",
+        )
+
+    # Cap each line so a pasted wall of text doesn't burn free daily Neurons
+    transcript_lines = []
+    for item in snapshot:
+        speaker = "User" if item["role"] == "user" else CHARACTER_NAME
+        snippet = " ".join(str(item.get("text", "")).split())[:320]
+        if snippet:
+            transcript_lines.append(f"{speaker}: {snippet}")
+
+    recap_system = (
+        "Summarize this conversation into a short third-person diary recap for future context. "
+        "Capture the main topics, emotional tone, and any events/plans mentioned in 2 to 3 concise sentences "
+        f"(under {MAX_JOURNAL_SUMMARY_LENGTH} characters). "
+        'Respond ONLY with valid JSON: {"title": "2 to 5 word title", "summary": "2 to 3 sentence recap."}'
+    )
+    try:
+        raw = await llm_provider.generate_raw(recap_system, "\n".join(transcript_lines), max_tokens=300)
+        title, summary = _parse_recap_output(raw)
+        if not summary:
+            raise RuntimeError("LLM returned an empty recap.")
+        async with session_lock:
+            entry, entries = journal_store.add(title, summary, pinned=False)
+        return {"status": "ok", "entry": entry, "entries": entries}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+    except Exception as exc:
+        print(f"[Journal Recap Error] {exc}")
+        raise HTTPException(status_code=500, detail=f"Recap failed: {exc}")
+
+
+@app.patch("/api/journal/{entry_id}")
+async def update_journal_entry(entry_id: str, request: JournalUpdateRequest):
+    try:
+        async with session_lock:
+            result = journal_store.update(
+                entry_id,
+                title=request.title,
+                summary=request.summary,
+                pinned=request.pinned,
+            )
+        if result is None:
+            raise HTTPException(status_code=404, detail="Diary entry not found.")
+        entry, entries = result
+        return {"status": "ok", "entry": entry, "entries": entries}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.delete("/api/journal/{entry_id}")
+async def delete_journal_entry(entry_id: str):
+    async with session_lock:
+        entries = journal_store.delete(entry_id)
+    if entries is None:
+        raise HTTPException(status_code=404, detail="Diary entry not found.")
+    return {"status": "ok", "entries": entries}
 
 
 @app.get("/api/chat/export")

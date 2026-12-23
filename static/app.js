@@ -73,6 +73,7 @@ function abortPendingChat() {
 }
 
 let currentAudio = null;
+let lastSpokenMsgEl = null; // Lets delete stop audio if the active reply is removed
 let currentAudioUrl = null;
 let currentMediaSource = null;
 
@@ -230,10 +231,24 @@ function updateFloatingBubble(text, sender) {
   floatingChatBubble.classList.remove("hidden");
 }
 
-function appendMessage(text, sender, updateFloating = true) {
+function appendMessage(text, sender, updateFloating = true, msgId = null) {
   const msgDiv = document.createElement("div");
   msgDiv.classList.add("message", sender === "user" ? "user-msg" : "ai-msg");
-  msgDiv.textContent = text;
+  if (msgId) msgDiv.dataset.msgId = msgId;
+
+  const textSpan = document.createElement("span");
+  textSpan.className = "message-text";
+  textSpan.textContent = text;
+
+  const delBtn = document.createElement("button");
+  delBtn.type = "button";
+  delBtn.className = "msg-delete-btn";
+  delBtn.title = msgId ? "Delete message" : "Dismiss message";
+  delBtn.setAttribute("aria-label", delBtn.title);
+  delBtn.textContent = "×";
+
+  msgDiv.appendChild(textSpan);
+  msgDiv.appendChild(delBtn);
   chatBox.appendChild(msgDiv);
   chatBox.scrollTop = chatBox.scrollHeight;
 
@@ -242,6 +257,69 @@ function appendMessage(text, sender, updateFloating = true) {
   }
   return msgDiv;
 }
+
+function syncLatestSubtitleFromDom() {
+  const bubbles = chatBox.querySelectorAll(".message");
+  if (bubbles.length === 0) {
+    updateFloatingBubble("", "ai");
+    if (window.updateCallSubtitle) {
+      window.updateCallSubtitle("Tap the mic to start talking.", "assistant");
+    }
+    return;
+  }
+  const lastEl = bubbles[bubbles.length - 1];
+  const textEl = lastEl.querySelector(".message-text");
+  const text = (textEl ? textEl.textContent : lastEl.textContent).trim();
+  const isUser = lastEl.classList.contains("user-msg");
+  updateFloatingBubble(text, isUser ? "user" : "ai");
+  if (window.updateCallSubtitle) {
+    window.updateCallSubtitle(text, isUser ? "user" : "assistant");
+  }
+}
+
+chatBox.addEventListener("click", async (e) => {
+  const delBtn = e.target.closest(".msg-delete-btn");
+  if (!delBtn) return;
+  const msgEl = delBtn.closest(".message");
+  if (!msgEl) return;
+  if (isProcessing || isChangingTtsLang || isSessionMutationPending) return;
+
+  const msgId = msgEl.dataset.msgId;
+  const promptText = msgId
+    ? "Delete this message from the chat and AI context?"
+    : "Dismiss this message?";
+  if (!confirm(promptText)) return;
+
+  // Local-only bubbles (welcome / errors) never touch the server
+  if (!msgId) {
+    msgEl.remove();
+    syncLatestSubtitleFromDom();
+    return;
+  }
+
+  isSessionMutationPending = true;
+  setUIState(isProcessing, isProcessing ? statusText.textContent : "Online");
+  try {
+    const res = await fetch(`/api/chat/messages/${encodeURIComponent(msgId)}`, {
+      method: "DELETE",
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Could not delete message.");
+
+    if (msgEl === lastSpokenMsgEl) {
+      stopCurrentAudio();
+      lastSpokenMsgEl = null;
+    }
+    msgEl.remove();
+    syncLatestSubtitleFromDom();
+    live2d.showReactionBadge("Message deleted");
+  } catch (err) {
+    alert("Delete failed: " + err.message);
+  } finally {
+    isSessionMutationPending = false;
+    setUIState(isProcessing, isProcessing ? statusText.textContent : "Online");
+  }
+});
 
 function setUIState(locked, statusLabel) {
   isProcessing = locked;
@@ -440,7 +518,7 @@ async function sendMessageToBackend(messageText) {
     console.warn("[Audio Context Unavailable]", error);
   }
   stopCurrentAudio();
-  appendMessage(trimmed, "user");
+  const userMsgEl = appendMessage(trimmed, "user");
   if (window.updateCallSubtitle) window.updateCallSubtitle(trimmed, "user");
   userInput.value = "";
   setUIState(true, "Thinking...");
@@ -465,7 +543,15 @@ async function sendMessageToBackend(messageText) {
     if (!response.ok) throw new Error(data.detail || "Server error");
     if (data.stale) return; // Ignored because user reset or imported mid-reply
 
-    appendMessage(data.reply, "ai");
+    if (userMsgEl && data.user_msg_id) {
+      userMsgEl.dataset.msgId = data.user_msg_id;
+    }
+    const aiMsgEl = appendMessage(
+      data.reply,
+      "ai",
+      true,
+      data.reply_msg_id || null
+    );
 
     if (window.updateCallSubtitle)
       window.updateCallSubtitle(data.reply, "assistant");
@@ -474,7 +560,10 @@ async function sendMessageToBackend(messageText) {
       const fallbackDelay = data.audio_base64 ? 0 : 3000;
       live2d.setExpression(data.expression, fallbackDelay);
     }
-    if (data.audio_base64) playBase64Audio(data.audio_base64, data.audio_mime);
+    if (data.audio_base64) {
+      lastSpokenMsgEl = aiMsgEl;
+      playBase64Audio(data.audio_base64, data.audio_mime);
+    }
   } catch (error) {
     // Ignore errors from requests superseded by Reset or Import
     if (requestVersion !== chatRequestVersion) return;
@@ -518,6 +607,7 @@ resetChatBtn.addEventListener("click", async () => {
 
     chatRequestVersion++;
     abortPendingChat();
+    lastSpokenMsgEl = null;
     chatBox.innerHTML = "";
     appendMessage(
       "Chat cleared! Let's start fresh—what's on your mind?",
@@ -586,11 +676,12 @@ importChatInput.addEventListener("change", async () => {
     if (!res.ok) throw new Error(data.detail || "Could not import chat.");
 
     chatRequestVersion++;
+    lastSpokenMsgEl = null;
     chatBox.innerHTML = "";
     const restored = data.messages || [];
     restored.forEach((m) => {
       const sender = m.role === "user" ? "user" : "ai";
-      appendMessage(m.text, sender, false);
+      appendMessage(m.text, sender, false, m.id || null);
     });
 
     if (restored.length > 0) {

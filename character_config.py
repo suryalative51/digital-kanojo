@@ -15,6 +15,7 @@ import os
 ACTIVE_PROVIDER = "cloudflare"   # Options: "gemini", "cloudflare"
 ACTIVE_MODEL = "march7"      # Options: keys inside MODELS below
 ACTIVE_TTS_LANGUAGE = "ja"   # Default on startup: "ja" (Japanese) or "en" (English)
+DEBUG_LLM_LOGS = True        # True: dump full prompts & raw replies to CLI; False: zero overhead
 
 # ---------------------------------------------------------------------------
 # TTS LANGUAGE PRESETS (Edge-TTS voice + lightweight EQ/dynamics)
@@ -66,6 +67,72 @@ TTS_PRESETS = {
             "comp_ratio": 1.6,
             "target_rms_db": -17.0,
         },
+    },
+}
+
+# ---------------------------------------------------------------------------
+# UNIVERSAL VOICE TONE PRESETS (Deltas applied on top of TTS_PRESETS)
+# Uses integer Edge-TTS strings (% / Hz) so every Live2D model gets lively
+# prosody without tying voice tuning to model-specific expression names.
+# ---------------------------------------------------------------------------
+VOICE_TONE_LIMITS = {
+    "rate_min": -30,    # %
+    "rate_max": 35,     # %
+    "pitch_min": -25,   # Hz
+    "pitch_max": 42,    # Hz (keeps NanamiNeural +32Hz + excited +8Hz natural)
+    "volume_min": -25,  # %
+    "volume_max": 10,   # %
+}
+
+VOICE_TONE_PRESETS = {
+    "neutral": {
+        "desc": "normal relaxed speech",
+        "rate_delta": 0,
+        "pitch_delta": 0,
+        "volume_delta": 0,
+        "fx_delta": {},
+    },
+    "excited": {
+        "desc": "hyped, thrilled, or enthusiastically celebrating",
+        "rate_delta": 6,
+        "pitch_delta": 8,
+        "volume_delta": 2,
+        "fx_delta": {"presence_db": 0.4, "air_db": 0.5},
+    },
+    "playful": {
+        "desc": "teasing, cheeky, bubbly, or joking around",
+        "rate_delta": 4,
+        "pitch_delta": 6,
+        "volume_delta": 0,
+        "fx_delta": {"air_db": 0.4},
+    },
+    "warm": {
+        "desc": "affectionate, comforting, soft, or reassuring",
+        "rate_delta": -2,
+        "pitch_delta": -2,
+        "volume_delta": -2,
+        "fx_delta": {"air_db": -0.3, "comp_ratio": -0.2},
+    },
+    "shy": {
+        "desc": "flustered, embarrassed, blushing, or hesitant",
+        "rate_delta": -3,
+        "pitch_delta": 4,
+        "volume_delta": -6,
+        "fx_delta": {"presence_db": -0.3, "target_rms_db": -1.0},
+    },
+    "sad": {
+        "desc": "down, sympathetic, hurt, or playfully pouting",
+        "rate_delta": -6,
+        "pitch_delta": -5,
+        "volume_delta": -4,
+        "fx_delta": {"air_db": -0.6, "target_rms_db": -1.0},
+    },
+    "sleepy": {
+        "desc": "drowsy, cozy late-night, or whispering quietly",
+        "rate_delta": -8,
+        "pitch_delta": -6,
+        "volume_delta": -6,
+        "fx_delta": {"presence_db": -0.4, "air_db": -0.8, "target_rms_db": -1.5},
     },
 }
 
