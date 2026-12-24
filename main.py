@@ -1,5 +1,5 @@
 import asyncio
-import base64
+import struct
 import json
 import re
 import sys
@@ -935,11 +935,11 @@ async def _stream_edge_tts(text: str, voice: str, rate: str, pitch: str, volume:
     return bytes(audio_buffer)
 
 
-async def generate_speech_base64(
+async def generate_speech_bytes(
     text: str,
     lang_key: str,
     tone_key: str = "neutral",
-) -> tuple[str | None, str]:
+) -> tuple[bytes | None, str]:
     speakable_text = clean_text_for_tts(text)
     if not speakable_text:
         return None, "audio/mp3"
@@ -953,8 +953,9 @@ async def generate_speech_base64(
         if not raw_audio:
             return None, "audio/mp3"
 
+        # voice_fx.py still returns (bytes, "audio/wav") or raw (bytes, "audio/mp3") fallback
         processed_bytes, mime_type = await voice_fx.process(raw_audio, fx_cfg)
-        return base64.b64encode(processed_bytes).decode("utf-8"), mime_type
+        return processed_bytes or None, mime_type
 
     except asyncio.TimeoutError:
         print(f"[TTS Warning] Edge-TTS timed out after {TTS_TIMEOUT_SECONDS:.0f}s; returning text only.")
@@ -1101,19 +1102,32 @@ async def chat(request: ChatRequest):
             else:
                 return {"stale": True}
 
-        audio_base64, audio_mime = await generate_speech_base64(reply_text, active_lang, tone_name)
+        audio_bytes, audio_mime = await generate_speech_bytes(reply_text, active_lang, tone_name)
         async with session_lock:
             if session_version != start_version:
                 return {"stale": True}
-        return {
+
+        meta = {
             "reply": reply_text,
             "expression": expr_name,
             "tone": tone_name,
             "user_msg_id": user_msg_id,
             "reply_msg_id": reply_msg_id,
-            "audio_base64": audio_base64,
             "audio_mime": audio_mime,
+            "has_audio": bool(audio_bytes),
         }
+
+        if not audio_bytes:
+            return meta
+
+        # Single-roundtrip frame: [4B big-endian JSON byte len][UTF-8 JSON][raw WAV/MP3]
+        meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+        payload = struct.pack(">I", len(meta_bytes)) + meta_bytes + audio_bytes
+        return Response(
+            content=payload,
+            media_type="application/octet-stream",
+            headers={"Cache-Control": "no-store"},
+        )
 
     except Exception as e:
         print(f"[Chat Error | {ACTIVE_PROVIDER_KEY}] {e}")

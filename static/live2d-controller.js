@@ -38,6 +38,10 @@ class Live2DController {
 
     this.smoothedMouthOpen = 0.0;
     this.idleTime = 0.0;
+
+    // Typed-array snapshot of resting parameter values (zero per-frame overhead)
+    this.baseParamValues = null;
+    this.hasDirtyMotion = false;
   }
 
   async init() {
@@ -65,12 +69,29 @@ class Live2DController {
     });
 
     const resizeObserver = new ResizeObserver(() => {
-      if (this.pixiApp) {
+      // Skip wasted off-screen WebGL resizes while tab/app is backgrounded
+      if (this.pixiApp && !document.hidden) {
         this.pixiApp.resize();
         this.updateTransform();
       }
     });
     resizeObserver.observe(this.stageEl);
+
+    // Pause WebGL render loop when hidden to save Android battery & laptop GPU
+    this._onVisibilityChange = () => {
+      if (!this.pixiApp) return;
+      if (document.hidden) {
+        if (this.pixiApp.ticker.started) this.pixiApp.ticker.stop();
+      } else {
+        this.pixiApp.resize();
+        this.updateTransform();
+        if (!this.pixiApp.ticker.started) this.pixiApp.ticker.start();
+      }
+    };
+    document.addEventListener("visibilitychange", this._onVisibilityChange);
+    if (document.hidden && this.pixiApp.ticker.started) {
+      this.pixiApp.ticker.stop();
+    }
 
     this.bindStageControls();
     await this.loadActiveModelFromConfig();
@@ -114,6 +135,8 @@ class Live2DController {
       this.pixiApp.stage.removeChild(this.model);
       this.model.destroy({ children: true, texture: true, baseTexture: true });
       this.model = null;
+      this.baseParamValues = null;
+      this.hasDirtyMotion = false;
     }
 
     try {
@@ -126,6 +149,7 @@ class Live2DController {
 
       this.offsetX = 0;
       this.updateTransform();
+      this.snapshotBasePose(); // Capture neutral defaults before any tap or expression runs
 
       const rawExpressions =
         loadedModel.internalModel?.settings?.expressions || [];
@@ -144,6 +168,58 @@ class Live2DController {
     }
   }
 
+  snapshotBasePose() {
+    const coreModel = this.model?.internalModel?.coreModel;
+    if (!coreModel || typeof coreModel.getParameterCount !== "function") {
+      this.baseParamValues = null;
+      return;
+    }
+    const count = coreModel.getParameterCount();
+    const hasDefaultFn =
+      typeof coreModel.getParameterDefaultValueByIndex === "function";
+    const hasValueFn = typeof coreModel.getParameterValueByIndex === "function";
+    if (!hasDefaultFn && !hasValueFn) {
+      this.baseParamValues = null;
+      return;
+    }
+
+    const defaults = new Float32Array(count);
+    for (let i = 0; i < count; i++) {
+      defaults[i] = hasDefaultFn
+        ? coreModel.getParameterDefaultValueByIndex(i)
+        : coreModel.getParameterValueByIndex(i);
+    }
+    this.baseParamValues = defaults;
+  }
+
+  stopMotions() {
+    const motionManager = this.model?.internalModel?.motionManager;
+    if (motionManager && typeof motionManager.stopAllMotions === "function") {
+      motionManager.stopAllMotions();
+    }
+  }
+
+  restoreBasePose() {
+    const coreModel = this.model?.internalModel?.coreModel;
+    if (
+      !coreModel ||
+      !this.baseParamValues ||
+      typeof coreModel.setParameterValueByIndex !== "function"
+    ) {
+      this.hasDirtyMotion = false;
+      return;
+    }
+    // Restores arm/camera/pose params that motions or expressions left behind
+    for (let i = 0; i < this.baseParamValues.length; i++) {
+      coreModel.setParameterValueByIndex(i, this.baseParamValues[i]);
+    }
+    // Overwrite Cubism 4's saved parameter buffer so old poses stop sticking
+    if (typeof coreModel.saveParameters === "function") {
+      coreModel.saveParameters();
+    }
+    this.hasDirtyMotion = false;
+  }
+
   setExpression(expressionName, autoResetMs = 0) {
     if (!this.model) return;
 
@@ -155,16 +231,28 @@ class Live2DController {
     const exprManager =
       this.model.internalModel?.motionManager?.expressionManager;
 
+    // Always stop running pose motions before resetting or changing expressions
+    this.stopMotions();
+
     if (!expressionName || expressionName === "Neutral") {
       if (exprManager && typeof exprManager.resetExpression === "function") {
         exprManager.resetExpression();
       }
+      this.restoreBasePose();
       this.activeExpression = "Neutral";
       this.highlightActiveExpressionButton();
       return;
     }
 
     if (this.availableExpressions.includes(expressionName)) {
+      // Clear any previous expression/motion residue so poses never overlap
+      if (this.activeExpression !== "Neutral" || this.hasDirtyMotion) {
+        if (exprManager && typeof exprManager.resetExpression === "function") {
+          exprManager.resetExpression();
+        }
+        this.restoreBasePose();
+      }
+
       this.model.expression(expressionName);
       this.activeExpression = expressionName;
       this.highlightActiveExpressionButton();
@@ -197,7 +285,10 @@ class Live2DController {
     if (!this.model || !motionGroup) return;
     const motionGroups = this.model.internalModel?.settings?.motions || {};
     if (motionGroups[motionGroup] && motionGroups[motionGroup].length > index) {
-      this.model.motion(motionGroup, index, 2);
+      this.stopMotions();
+      this.hasDirtyMotion = true;
+      // Priority 3 (FORCE) lets new tap reactions interrupt an active pose motion
+      this.model.motion(motionGroup, index, 3);
     }
   }
 
@@ -234,7 +325,9 @@ class Live2DController {
     if (!coreModel || typeof coreModel.setParameterValueById !== "function")
       return;
 
-    this.idleTime += delta * 0.035;
+    // Cap frame delta (~50 ms at 60 fps) to prevent sway jumps after tab suspension
+    const safeDelta = Math.min(Number.isFinite(delta) ? delta : 1, 3.0);
+    this.idleTime += safeDelta * 0.035;
 
     // Gentle chest breathing cycle
     const breathValue = (Math.sin(this.idleTime * 1.4) + 1) * 0.5;

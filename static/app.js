@@ -72,10 +72,10 @@ function abortPendingChat() {
   }
 }
 
-let currentAudio = null;
+let currentAudioSource = null;
+let audioPlayToken = 0; // Cancels in-flight decodeAudioData() after stop/reset/delete
+const utf8Decoder = new TextDecoder(); // Reused across binary chat replies
 let lastSpokenMsgEl = null; // Lets delete stop audio if the active reply is removed
-let currentAudioUrl = null;
-let currentMediaSource = null;
 
 let playbackAudioCtx = null;
 let playbackAnalyser = null;
@@ -382,28 +382,23 @@ function getLiveSpeechAmplitude() {
 }
 
 function stopCurrentAudio() {
-  const interrupted = Boolean(
-    currentAudio && !currentAudio.paused && !currentAudio.ended
-  );
+  audioPlayToken++; // Invalidate any pending async decodeAudioData()
+  const interrupted = Boolean(isSpeaking || currentAudioSource);
   isSpeaking = false;
-  if (currentMediaSource) {
+  lastSpokenMsgEl = null;
+
+  if (currentAudioSource) {
+    const src = currentAudioSource;
+    currentAudioSource = null;
+    src.onended = null;
     try {
-      currentMediaSource.disconnect();
+      src.stop(0);
     } catch (_) {}
-    currentMediaSource = null;
+    try {
+      src.disconnect();
+    } catch (_) {}
   }
-  if (currentAudio) {
-    const audio = currentAudio;
-    currentAudio = null;
-    audio.onended = null;
-    audio.onerror = null;
-    audio.pause();
-    audio.currentTime = 0;
-  }
-  if (currentAudioUrl) {
-    URL.revokeObjectURL(currentAudioUrl);
-    currentAudioUrl = null;
-  }
+
   voiceStatus.textContent = "Voice Ready";
   if (interrupted) {
     live2d.cancelExpressionReset();
@@ -411,51 +406,51 @@ function stopCurrentAudio() {
   }
 }
 
-function playBase64Audio(base64String, mimeType = "audio/mp3") {
-  if (!base64String) return;
+async function playBinaryAudio(arrayBuffer) {
+  if (!arrayBuffer || arrayBuffer.byteLength === 0) return;
   stopCurrentAudio();
   live2d.cancelExpressionReset();
+  const myToken = audioPlayToken;
 
   try {
     ensurePlaybackAnalyser();
+    // Decodes WAV or MP3 directly off raw bytes (zero base64 / Blob URL allocation)
+    const decodedBuffer = await playbackAudioCtx.decodeAudioData(arrayBuffer);
+    if (myToken !== audioPlayToken) return;
 
-    const binaryString = atob(base64String);
-    const bytes = new Uint8Array(binaryString.length);
-    for (let i = 0; i < binaryString.length; i++) {
-      bytes[i] = binaryString.charCodeAt(i);
+    // Brief non-hanging resume check in case mobile Firefox kept the context suspended
+    if (playbackAudioCtx.state === "suspended") {
+      await Promise.race([
+        playbackAudioCtx.resume().catch(() => {}),
+        new Promise((resolve) => setTimeout(resolve, 250)),
+      ]);
+      if (myToken !== audioPlayToken) return;
     }
-
-    const audioType = mimeType === "audio/wav" ? "audio/wav" : "audio/mp3";
-    const audioBlob = new Blob([bytes], { type: audioType });
-    currentAudioUrl = URL.createObjectURL(audioBlob);
-    currentAudio = new Audio(currentAudioUrl);
-
-    currentMediaSource =
-      playbackAudioCtx.createMediaElementSource(currentAudio);
-    currentMediaSource.connect(playbackAnalyser);
-
-    currentAudio.onplay = () => {
-      isSpeaking = true;
-      voiceStatus.textContent = "Speaking...";
-      live2d.cancelExpressionReset();
-    };
-    currentAudio.onended = () => {
-      stopCurrentAudio();
-      live2d.scheduleExpressionReset(3000);
-    };
-    currentAudio.onerror = () => {
-      stopCurrentAudio();
-      voiceStatus.textContent = "Audio Error";
-      live2d.scheduleExpressionReset(3000);
-    };
-
-    currentAudio.play().catch((err) => {
-      console.warn("[Autoplay Blocked]", err);
+    if (playbackAudioCtx.state !== "running") {
       stopCurrentAudio();
       voiceStatus.textContent = "Audio Blocked";
       live2d.scheduleExpressionReset(3000);
-    });
+      return;
+    }
+
+    const source = playbackAudioCtx.createBufferSource();
+    source.buffer = decodedBuffer;
+    source.connect(playbackAnalyser);
+    source.onended = () => {
+      // Only reset state if this node is still the active playback source
+      if (currentAudioSource === source) {
+        stopCurrentAudio();
+        live2d.scheduleExpressionReset(3000);
+      }
+    };
+
+    currentAudioSource = source;
+    isSpeaking = true;
+    voiceStatus.textContent = "Speaking...";
+    live2d.cancelExpressionReset();
+    source.start(0);
   } catch (error) {
+    if (myToken !== audioPlayToken) return;
     console.error("[Audio Decode Error]", error);
     stopCurrentAudio();
     voiceStatus.textContent = "Audio Error";
@@ -539,8 +534,42 @@ async function sendMessageToBackend(messageText) {
       signal: controller.signal,
     });
 
-    const data = await response.json();
-    if (!response.ok) throw new Error(data.detail || "Server error");
+    let data;
+    let audioBytes = null;
+    const contentType = (
+      response.headers.get("content-type") || ""
+    ).toLowerCase();
+
+    if (!response.ok) {
+      let detail = "Server error";
+      if (contentType.includes("application/json")) {
+        const errJson = await response.json().catch(() => null);
+        if (errJson?.detail) detail = errJson.detail;
+      } else {
+        const errText = await response.text().catch(() => "");
+        if (errText) detail = errText.slice(0, 200);
+      }
+      throw new Error(detail);
+    }
+
+    if (contentType.includes("application/octet-stream")) {
+      const rawBuf = await response.arrayBuffer();
+      if (rawBuf.byteLength < 4) {
+        throw new Error("Incomplete binary chat response.");
+      }
+      const metaLen = new DataView(rawBuf).getUint32(0, false);
+      if (4 + metaLen > rawBuf.byteLength) {
+        throw new Error("Corrupted binary chat header.");
+      }
+      data = JSON.parse(utf8Decoder.decode(new Uint8Array(rawBuf, 4, metaLen)));
+      if (rawBuf.byteLength > 4 + metaLen) {
+        // slice() detaches cleanly from rawBuf so JSON bytes can be GC'd right after decode
+        audioBytes = rawBuf.slice(4 + metaLen);
+      }
+    } else {
+      data = await response.json();
+    }
+
     if (data.stale) return; // Ignored because user reset or imported mid-reply
 
     if (userMsgEl && data.user_msg_id) {
@@ -556,13 +585,14 @@ async function sendMessageToBackend(messageText) {
     if (window.updateCallSubtitle)
       window.updateCallSubtitle(data.reply, "assistant");
 
+    const hasAudio = Boolean(audioBytes && audioBytes.byteLength > 0);
     if (data.expression) {
-      const fallbackDelay = data.audio_base64 ? 0 : 3000;
+      const fallbackDelay = hasAudio ? 0 : 3000;
       live2d.setExpression(data.expression, fallbackDelay);
     }
-    if (data.audio_base64) {
-      lastSpokenMsgEl = aiMsgEl;
-      playBase64Audio(data.audio_base64, data.audio_mime);
+    if (hasAudio) {
+      playBinaryAudio(audioBytes);
+      lastSpokenMsgEl = aiMsgEl; // Set after playBinaryAudio's internal stopCurrentAudio()
     }
   } catch (error) {
     // Ignore errors from requests superseded by Reset or Import

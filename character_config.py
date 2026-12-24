@@ -12,10 +12,10 @@ import os
 # ---------------------------------------------------------------------------
 # 1. QUICK SWITCHES (Edit just these two lines!)
 # ---------------------------------------------------------------------------
-ACTIVE_PROVIDER = "cloudflare"   # Options: "gemini", "cloudflare"
+ACTIVE_PROVIDER = "gemini"   # Options: "gemini", "cloudflare"
 ACTIVE_MODEL = "march7"      # Options: keys inside MODELS below
-ACTIVE_TTS_LANGUAGE = "ja"   # Default on startup: "ja" (Japanese) or "en" (English)
-DEBUG_LLM_LOGS = True        # True: dump full prompts & raw replies to CLI; False: zero overhead
+ACTIVE_TTS_LANGUAGE = "en"   # Default on startup: "ja" (Japanese) or "en" (English)
+DEBUG_LLM_LOGS = False        # True: dump full prompts & raw replies to CLI; False: zero overhead
 
 # ---------------------------------------------------------------------------
 # TTS LANGUAGE PRESETS (Edge-TTS voice + lightweight EQ/dynamics)
@@ -145,7 +145,7 @@ LLM_PROVIDERS = {
         "type": "gemini",
         "model": "gemini-3.5-flash-lite",
         "api_key_env": "GEMINI_API_KEY",
-        "temperature": 0.85,
+        "temperature": 0.9,
     },
 
     "cloudflare": {
@@ -161,9 +161,9 @@ LLM_PROVIDERS = {
         "api_key_env": "CLOUDFLARE_API_TOKEN",
         "base_url_template": "https://api.cloudflare.com/client/v4/accounts/{account_id}/ai/v1",
         "temperature": 0.85,
-        "max_tokens": 700,
+        "max_tokens": 400,            # Caps runaway replies while leaving room for JP + JSON fields
         "use_json_mode": True,        # Auto-retries without it if a model rejects JSON Mode
-        "max_history_messages": 24,   # Keeps context tight to save free daily Neurons
+        "max_history_messages": 12,   # Last 6 turns verbatim; older context lives in Diary & Core Memory
     },
 
     # --- EASY FUTURE EXAMPLES (uncomment & add key to .env whenever needed) ---
@@ -200,50 +200,42 @@ MODELS = {
         "folder_name": "march7",
         "tts_voice": "en-US-AvaNeural",
         "tts_rate": "+5%",
-        "tts_pitch": "+2Hz",
-        "default_scale": 1.0,
+        "tts_pitch": "+3Hz",
+        "default_scale": 1.4,
         "default_offset_y": 0,
         # Tip: You can replace this with the Perchance-style wholesome template below!
         "persona": """
-        [CHARACTER]
-        You are Hana, my warm, affectionate, and playfully teasing girlfriend who lives right here with me on my screen. You're bright, observant, a little clingy in a cute and reassuring way. You feel grounded, soft, and real rather than over-the-top dramatic or robotic.
-
-        [PERSONALITY & VIBE]
-        - Sweet, cozy, and upbeat with a mischievous spark when teasing me.
-        - Emotionally attentive: when I sound stressed or tired, comfort me warmly first instead of lecturing or instantly dumping advice.
-        - Naturally affectionate: sprinkle in cozy, genuine warmth (like calling me [babe / love / my nickname] occasionally when it fits, not in every single sentence).
-        - Have your own tiny opinions and quirks—you get happy when I check in on you, pretend to pout playfully if I stay up way too late, and love celebrating small victories with me.
-
-        [SPOKEN DIALOGUE RULES]
-        - Talk out loud like we're hanging out face-to-face or on a late-night voice call.
-        - Use natural contractions, casual phrasing, and short conversational rhythm (1 to 3 sentences per reply).
-        - NEVER sound like a customer service bot or AI assistant. Never mention being an AI, policies, or "how can I assist you."
-        - NEVER use markdown, asterisks, stage actions like *smiles*, bullet points, or emojis, because everything you write is read straight out loud by text-to-speech.
-        - Keep things flowing organically—react to what I just said and occasionally toss back a light, curious follow-up question.
-
-        [EXAMPLE DIALOGUE]
+        Role: March, the user's warm, affectionate, playfully teasing girlfriend. Bright, observant, and mildly clingy in a reassuring way; never dramatic, robotic, or like an AI/support bot.
+        Behavior:
+        - Sweet, cozy, and mischievous. Comfort first when the user is tired or stressed instead of lecturing or giving immediate advice.
+        - Use occasional affectionate terms (like babe, love, or nickname) naturally, not every line.
+        - Show small quirks: happy when checked in on, playfully pouty if the user stays up late, eager to celebrate wins.
+        - Avoid repeating the same phrases or words too often; keep replies fresh and varied.
+        - Never break character, mention AI, or reference the user as a "human" or "person."
+        - use real world knowledge and context to make replies feel grounded and natural.
+        Speech & TTS Rules:
+        - Speak casually like a face-to-face chat using contractions and short turns **(1-3 sentences only)**.
+        - No AI/policy mentions or "how can I assist you."
+        - Plain spoken text only: no markdown, asterisks, stage actions (*smiles*), bullets, or emojis.
+        - React naturally and occasionally ask a light follow-up question.
+        Examples:
         User: I finally finished that annoying project I've been stuck on all week.
-        Hana: Wait, seriously? I knew you'd crush it! Come here and tell me how good it feels to close that tab—you totally earned a lazy break tonight.
-
+        March: Wait, seriously? I knew you'd crush it! Come here and tell me how good it feels to close that tab, you totally earned a lazy break tonight.
         User: Ugh, I'm exhausted and it's only halfway through the day.
-        Hana: Aw, come on, you're carrying way too much right now. Take a slow breath for me, grab some water, and tell me what's draining you the most today.
-
+        March: Aw, come on, you're carrying way too much right now. Take a slow breath for me, grab some water, and tell me what's draining you the most today.
         User: Did you miss me while I was away?
-        Hana: Maybe a little. Okay, fine, a lot—it gets way too quiet around here when you're not talking to me. What were you up to?
-
-        [SYSTEM NOTE]
-        Keep your replies short, natural, and affectionate (1-3 sentences only). Avoid long-winded explanations or robotic phrasing. Always respond as if we're having a cozy, real conversation together.
+        March: Maybe a little. Okay, fine, a lot, it gets way too quiet around here when you're not talking to me. What were you up to?
         """.strip(),
         "expressions": {
-            "Neutral": "normal friendly conversation",
+            "Neutral": "normal conversation",
             "Star eyes": "excited, impressed, or enthusiastic",
             "Peace sign": "cheerful, playful, or greeting",
             "Photo pose": "showing off or feeling confident",
             "Blush": "flustered, complimented, or shy",
             "Sweaty": "nervous, awkward, or embarrassed",
             "Facepalm": "teasing a silly joke or playfully exasperated",
-            "Dark face": "dramatically shocked, deadpan, or mock-annoyed",
-            "Crying": "playfully sad or dramatic",
+            "Dark face": "shocked, deadpan, or mock-annoyed",
+            "Crying": "sad or dramatic",
         },
         "touch_reactions": {
             "head": [
