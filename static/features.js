@@ -400,6 +400,164 @@
     }
   }
 
+  // ======================================================================
+  // 2C. LIVE VOICE & BRAIN TUNER (backed by user_settings.json)
+  // ======================================================================
+  const tunerToggleBtn = document.getElementById("tuner-toggle-btn");
+  const tunerChevron = document.getElementById("tuner-chevron");
+  const tunerPanel = document.getElementById("tuner-panel");
+  const tunerBaseNote = document.getElementById("tuner-base-note");
+  const tunerRate = document.getElementById("tuner-rate");
+  const tunerRateVal = document.getElementById("tuner-rate-val");
+  const tunerPitch = document.getElementById("tuner-pitch");
+  const tunerPitchVal = document.getElementById("tuner-pitch-val");
+  const tunerVad = document.getElementById("tuner-vad");
+  const tunerVadVal = document.getElementById("tuner-vad-val");
+  const tunerTemp = document.getElementById("tuner-temp");
+  const tunerTempVal = document.getElementById("tuner-temp-val");
+  const tunerHist = document.getElementById("tuner-hist");
+  const tunerHistVal = document.getElementById("tuner-hist-val");
+  const tunerDebug = document.getElementById("tuner-debug");
+  const tunerSaveBtn = document.getElementById("tuner-save-btn");
+  const tunerResetBtn = document.getElementById("tuner-reset-btn");
+  const tunerStatus = document.getElementById("tuner-status");
+
+  let tunerLoaded = false;
+  let tunerBusy = false;
+  let tunerStatusTimer = null;
+
+  function setTunerStatus(msg, clearMs = 3000) {
+    if (!tunerStatus) return;
+    tunerStatus.textContent = msg || "";
+    if (tunerStatusTimer) {
+      clearTimeout(tunerStatusTimer);
+      tunerStatusTimer = null;
+    }
+    if (msg && clearMs > 0) {
+      tunerStatusTimer = setTimeout(() => {
+        tunerStatus.textContent = "";
+      }, clearMs);
+    }
+  }
+
+  function formatSigned(val, unit) {
+    const n = Number(val) || 0;
+    return `${n >= 0 ? "+" : ""}${n}${unit}`;
+  }
+
+  function refreshTunerReadouts() {
+    if (tunerRate && tunerRateVal)
+      tunerRateVal.textContent = formatSigned(tunerRate.value, "%");
+    if (tunerPitch && tunerPitchVal)
+      tunerPitchVal.textContent = formatSigned(tunerPitch.value, "Hz");
+    if (tunerVad && tunerVadVal)
+      tunerVadVal.textContent = `${Number(tunerVad.value).toFixed(2)}s`;
+    if (tunerTemp && tunerTempVal)
+      tunerTempVal.textContent = Number(tunerTemp.value).toFixed(2);
+    if (tunerHist && tunerHistVal)
+      tunerHistVal.textContent = `${Number(tunerHist.value)} msgs`;
+  }
+
+  function applyTunerValues(values) {
+    if (!values) return;
+    if (tunerRate) tunerRate.value = values.rate_offset;
+    if (tunerPitch) tunerPitch.value = values.pitch_offset;
+    if (tunerVad) tunerVad.value = values.vad_min_silence;
+    if (tunerTemp) tunerTemp.value = values.temperature;
+    if (tunerHist) tunerHist.value = values.max_history_messages;
+    if (tunerDebug) tunerDebug.checked = Boolean(values.debug_llm_logs);
+    refreshTunerReadouts();
+  }
+
+  async function loadTunerSettings() {
+    if (!tunerPanel) return;
+    try {
+      const res = await fetch("/api/settings");
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Failed to load settings.");
+      applyTunerValues(data.values);
+      if (tunerBaseNote) {
+        tunerBaseNote.textContent = `${data.active_language.toUpperCase()} base: ${
+          data.base_rate
+        } / ${data.base_pitch} · ${data.provider}`;
+      }
+      tunerLoaded = true;
+    } catch (err) {
+      setTunerStatus(err.message, 4500);
+    }
+  }
+
+  async function saveTunerSettings() {
+    if (tunerBusy || !tunerRate) return;
+    tunerBusy = true;
+    if (tunerSaveBtn) tunerSaveBtn.disabled = true;
+    if (tunerResetBtn) tunerResetBtn.disabled = true;
+
+    const payload = {
+      rate_offset: Number(tunerRate.value),
+      pitch_offset: Number(tunerPitch.value),
+      vad_min_silence: Number(tunerVad.value),
+      temperature: Number(tunerTemp.value),
+      max_history_messages: Number(tunerHist.value),
+      debug_llm_logs: Boolean(tunerDebug?.checked),
+    };
+    try {
+      const res = await fetch("/api/settings", {
+        method: "PATCH",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Save failed.");
+      applyTunerValues(data.values);
+      setTunerStatus("Saved! VAD updates next mic tap.", 2800);
+    } catch (err) {
+      setTunerStatus(err.message, 4500);
+    } finally {
+      tunerBusy = false;
+      if (tunerSaveBtn) tunerSaveBtn.disabled = false;
+      if (tunerResetBtn) tunerResetBtn.disabled = false;
+    }
+  }
+
+  async function resetTunerSettings() {
+    if (tunerBusy) return;
+    tunerBusy = true;
+    if (tunerSaveBtn) tunerSaveBtn.disabled = true;
+    if (tunerResetBtn) tunerResetBtn.disabled = true;
+    try {
+      const res = await fetch("/api/settings/reset", { method: "POST" });
+      const data = await res.json();
+      if (!res.ok) throw new Error(data.detail || "Reset failed.");
+      applyTunerValues(data.values);
+      setTunerStatus("Restored defaults.", 2200);
+    } catch (err) {
+      setTunerStatus(err.message, 4500);
+    } finally {
+      tunerBusy = false;
+      if (tunerSaveBtn) tunerSaveBtn.disabled = false;
+      if (tunerResetBtn) tunerResetBtn.disabled = false;
+    }
+  }
+
+  if (tunerToggleBtn && tunerPanel) {
+    tunerToggleBtn.addEventListener("click", () => {
+      const willOpen = tunerPanel.classList.contains("hidden");
+      tunerPanel.classList.toggle("hidden", !willOpen);
+      tunerToggleBtn.setAttribute("aria-expanded", String(willOpen));
+      if (tunerChevron) tunerChevron.textContent = willOpen ? "▴" : "▾";
+      if (willOpen) loadTunerSettings(); // Lazy-refresh when opened (keeps base lang note current)
+    });
+  }
+
+  // Update labels locally during slider drag (zero network spam)
+  for (const el of [tunerRate, tunerPitch, tunerVad, tunerTemp, tunerHist]) {
+    if (el) el.addEventListener("input", refreshTunerReadouts);
+  }
+  if (tunerSaveBtn) tunerSaveBtn.addEventListener("click", saveTunerSettings);
+  if (tunerResetBtn)
+    tunerResetBtn.addEventListener("click", resetTunerSettings);
+
   async function recapCurrentSession() {
     if (journalBusy) return;
     setJournalBusy(true);
@@ -775,6 +933,44 @@
     }
   }
 
+  // Keeps Android screen awake during Call Mode over HTTPS (Firefox Android 126+)
+  let callWakeLock = null;
+
+  async function requestCallWakeLock() {
+    if (!("wakeLock" in navigator) || document.hidden) return;
+    if (callWakeLock) return;
+    try {
+      const sentinel = await navigator.wakeLock.request("screen");
+      // Guard against rapid Exit / tab hide while the request promise was resolving
+      if (!document.body.classList.contains("call-mode") || document.hidden) {
+        sentinel.release().catch(() => {});
+        return;
+      }
+      callWakeLock = sentinel;
+      sentinel.addEventListener("release", () => {
+        if (callWakeLock === sentinel) callWakeLock = null;
+      });
+    } catch (_) {
+      // System battery saver or low battery can decline Wake Lock; fail silently
+    }
+  }
+
+  function releaseCallWakeLock() {
+    if (!callWakeLock) return;
+    const sentinel = callWakeLock;
+    callWakeLock = null;
+    sentinel.release().catch(() => {});
+  }
+
+  document.addEventListener("visibilitychange", () => {
+    if (
+      document.visibilityState === "visible" &&
+      document.body.classList.contains("call-mode")
+    ) {
+      requestCallWakeLock();
+    }
+  });
+
   function enterCallMode() {
     if (callActive) return;
     callActive = true;
@@ -803,6 +999,8 @@
 
     seedSubtitleFromDom();
     document.body.classList.add("call-mode");
+    requestCallWakeLock();
+
     if (callOverlay) callOverlay.setAttribute("aria-hidden", "false");
 
     callStartedAt = Date.now();
@@ -822,6 +1020,8 @@
     callActive = false;
 
     document.body.classList.remove("call-mode");
+    releaseCallWakeLock();
+
     if (callOverlay) callOverlay.setAttribute("aria-hidden", "true");
 
     if (callTimerInterval) {

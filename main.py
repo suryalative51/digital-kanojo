@@ -39,6 +39,7 @@ from journal_store import (
     MAX_TITLE_LENGTH as MAX_JOURNAL_TITLE_LENGTH,
     JournalStore,
 )
+from settings_store import SETTING_SPECS, SettingsStore
 
 # ---------------------------------------------------------------------------
 # 1. ENVIRONMENT & CONFIG LOADING
@@ -358,6 +359,12 @@ def build_openai_messages(system_prompt: str, history: list[dict], user_text: st
 # ---------------------------------------------------------------------------
 # 2B. OPTIONAL CLI DEBUG LOGGER (Controlled by DEBUG_LLM_LOGS)
 # ---------------------------------------------------------------------------
+def is_debug_llm_logs() -> bool:
+    """Reads the live Tuner override when initialized; falls back to character_config.py."""
+    if "settings_store" in globals():
+        return bool(settings_store.get("debug_llm_logs"))
+    return bool(DEBUG_LLM_LOGS)
+
 def _safe_cli_print(text: str) -> None:
     """Prints immediately to Windows CMD without crashing on JP/emoji characters."""
     try:
@@ -376,7 +383,7 @@ def _log_llm_request(
     extra: str = "",
 ) -> None:
     """Dumps the full system prompt, history window, and current user input."""
-    if not DEBUG_LLM_LOGS:
+    if not is_debug_llm_logs():
         return
     header = f"========== LLM REQUEST [{label}] | {provider_name} ({model})"
     if extra:
@@ -411,7 +418,7 @@ def _log_llm_response(
     finish_reason: str | None = None,
 ) -> None:
     """Dumps the exact raw LLM reply (before <think>/fence stripping) plus metadata."""
-    if not DEBUG_LLM_LOGS:
+    if not is_debug_llm_logs():
         return
     meta = [f"{elapsed_ms:.0f} ms"]
     if finish_reason:
@@ -442,6 +449,10 @@ class GeminiProvider:
         self.chat_session = self._create_session(history=None)
         self._chat_lock = asyncio.Lock()
 
+    def apply_runtime_settings(self, temperature: float, max_history_messages: int) -> None:
+        # Applies on the next session reset/rebuild (stateless Cloudflare applies immediately)
+        self.temperature = float(temperature)
+
     def _create_session(self, history: list[types.Content] | None):
         return self.client.aio.chats.create(
             model=self.model,
@@ -467,7 +478,7 @@ class GeminiProvider:
     async def generate(self, user_text: str, history_snapshot: list[dict], system_prompt: str) -> tuple[str, str, str]:
         # Prevent overlapping requests from mutating the same stateful Gemini chat session
         async with self._chat_lock:
-            if DEBUG_LLM_LOGS:
+            if is_debug_llm_logs():
                 debug_messages = [{"role": "system", "content": self.system_prompt}]
                 for item in history_snapshot:
                     if item["role"] == "user":
@@ -513,7 +524,7 @@ class GeminiProvider:
         else:
             reply_text, expr_name, tone_name = parse_llm_json_reply(raw_text)
 
-        if DEBUG_LLM_LOGS:
+        if is_debug_llm_logs():
             usage_info = None
             um = getattr(response, "usage_metadata", None)
             if um is not None:
@@ -538,7 +549,7 @@ class GeminiProvider:
 
     async def generate_raw(self, system_prompt: str, user_text: str, max_tokens: int = 300) -> str:
         """Stateless one-off call (used for diary recaps) so chat_session stays untouched."""
-        if DEBUG_LLM_LOGS:
+        if is_debug_llm_logs():
             _log_llm_request(
                 "DIARY RECAP",
                 "gemini",
@@ -573,7 +584,7 @@ class GeminiProvider:
                 ensure_ascii=False,
             )
 
-        if DEBUG_LLM_LOGS:
+        if is_debug_llm_logs():
             usage_info = None
             um = getattr(response, "usage_metadata", None)
             if um is not None:
@@ -602,6 +613,10 @@ class OpenAICompatibleProvider:
         self.use_json_mode = bool(cfg.get("use_json_mode", True))
         self.max_history_messages = int(cfg.get("max_history_messages", 24))
         self.http_client = httpx.AsyncClient(timeout=45.0)
+    
+    def apply_runtime_settings(self, temperature: float, max_history_messages: int) -> None:
+        self.temperature = float(temperature)
+        self.max_history_messages = int(max_history_messages)
 
     def reset(self, history_items: list[dict] | None = None, system_prompt: str | None = None) -> None:
         # Stateless HTTP API: main.py's conversation_history is the single source of truth
@@ -639,7 +654,7 @@ class OpenAICompatibleProvider:
             payload["response_format"] = {"type": "json_object"}
 
         # Log before sending so the prompt is still visible if the API times out or errors
-        if DEBUG_LLM_LOGS:
+        if is_debug_llm_logs():
             _log_llm_request(
                 "CHAT",
                 ACTIVE_PROVIDER_KEY,
@@ -729,7 +744,7 @@ class OpenAICompatibleProvider:
         if self.use_json_mode:
             payload["response_format"] = {"type": "json_object"}
 
-        if DEBUG_LLM_LOGS:
+        if is_debug_llm_logs():
             _log_llm_request(
                 "DIARY RECAP",
                 ACTIVE_PROVIDER_KEY,
@@ -795,6 +810,17 @@ def create_llm_provider(cfg: dict, system_prompt: str):
 # ---------------------------------------------------------------------------
 memory_store = MemoryStore("memory.json")
 journal_store = JournalStore("journal.json")
+
+DEFAULT_SETTINGS = {
+    "rate_offset": 0,
+    "pitch_offset": 0,
+    "vad_min_silence": 0.65,
+    "temperature": float(PROVIDER_CFG.get("temperature", 0.7)),
+    "max_history_messages": int(PROVIDER_CFG.get("max_history_messages", 12)),
+    "debug_llm_logs": bool(DEBUG_LLM_LOGS),
+}
+
+settings_store = SettingsStore("user_settings.json", defaults=DEFAULT_SETTINGS)
 _init_char_prompt, _ = build_system_prompts(
     active_tts_lang,
     memories=memory_store.items,
@@ -802,6 +828,10 @@ _init_char_prompt, _ = build_system_prompts(
     journal_entries=journal_store.items,
 )
 llm_provider = create_llm_provider(PROVIDER_CFG, _init_char_prompt)
+llm_provider.apply_runtime_settings(
+    settings_store.get("temperature"),
+    settings_store.get("max_history_messages"),
+)
 
 conversation_history: list[dict] = []
 session_version: int = 0
@@ -821,7 +851,7 @@ async def lifespan(_app: FastAPI):
     print(f"[Time] Local Clock    : {t_ctx['formatted']} ({t_ctx['label']})")
     print(f"[Memory] Loaded       : {len(memory_store.items)}/{MAX_MEMORIES} core memories")
     print(f"[Journal] Loaded      : {len(journal_store.items)}/{MAX_JOURNAL_ENTRIES} diary entries")
-    print(f"[Debug] LLM CLI Logs  : {'ON' if DEBUG_LLM_LOGS else 'OFF'}")
+    print(f"[Debug] LLM CLI Logs  : {'ON' if is_debug_llm_logs() else 'OFF'}")
     yield
     await llm_provider.close()
 
@@ -884,16 +914,19 @@ def resolve_tts_settings(lang_key: str, tone_key: str = "neutral") -> tuple[str,
     preset = TTS_PRESETS[lang_key]
     tone_cfg = VOICE_TONE_PRESETS.get(sanitize_tone(tone_key), VOICE_TONE_PRESETS["neutral"])
 
+    user_rate_offset = int(settings_store.get("rate_offset")) if "settings_store" in globals() else 0
+    user_pitch_offset = int(settings_store.get("pitch_offset")) if "settings_store" in globals() else 0
+
     rate = _shift_edge_param(
         preset["tts_rate"],
-        tone_cfg.get("rate_delta", 0),
+        user_rate_offset + tone_cfg.get("rate_delta", 0),
         "%",
         VOICE_TONE_LIMITS["rate_min"],
         VOICE_TONE_LIMITS["rate_max"],
     )
     pitch = _shift_edge_param(
         preset["tts_pitch"],
-        tone_cfg.get("pitch_delta", 0),
+        user_pitch_offset + tone_cfg.get("pitch_delta", 0),
         "Hz",
         VOICE_TONE_LIMITS["pitch_min"],
         VOICE_TONE_LIMITS["pitch_max"],
@@ -1054,6 +1087,17 @@ def get_active_model_info():
         "error": error_msg,
     }
 
+def _build_chat_response(meta: dict, audio_bytes: bytes | None):
+    """Single-roundtrip frame: [4B big-endian JSON len][UTF-8 JSON][raw WAV/MP3]."""
+    if not audio_bytes:
+        return meta
+    meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
+    payload = struct.pack(">I", len(meta_bytes)) + meta_bytes + audio_bytes
+    return Response(
+        content=payload,
+        media_type="application/octet-stream",
+        headers={"Cache-Control": "no-store"},
+    )
 
 @app.post("/api/chat")
 async def chat(request: ChatRequest):
@@ -1122,12 +1166,8 @@ async def chat(request: ChatRequest):
 
         # Single-roundtrip frame: [4B big-endian JSON byte len][UTF-8 JSON][raw WAV/MP3]
         meta_bytes = json.dumps(meta, ensure_ascii=False).encode("utf-8")
-        payload = struct.pack(">I", len(meta_bytes)) + meta_bytes + audio_bytes
-        return Response(
-            content=payload,
-            media_type="application/octet-stream",
-            headers={"Cache-Control": "no-store"},
-        )
+
+        return _build_chat_response(meta, audio_bytes)
 
     except Exception as e:
         print(f"[Chat Error | {ACTIVE_PROVIDER_KEY}] {e}")
@@ -1156,6 +1196,109 @@ async def delete_chat_message(msg_id: str):
         llm_provider.reset(list(conversation_history))
         remaining = len(conversation_history)
     return {"status": "ok", "deleted_id": msg_id, "count": remaining}
+
+@app.post("/api/chat/messages/{msg_id}/replay")
+async def replay_chat_message(msg_id: str):
+    """Re-synthesizes one saved AI bubble using its stored tone (0 LLM tokens, 0 disk cache)."""
+    async with session_lock:
+        target = next((m for m in conversation_history if m.get("id") == msg_id), None)
+        if target is None:
+            raise HTTPException(status_code=404, detail="Message not found.")
+        if target.get("role") != "model":
+            raise HTTPException(status_code=400, detail="Only assistant replies can be replayed.")
+        text = str(target.get("text") or "").strip()
+        tone_name = sanitize_tone(target.get("tone"))
+        active_lang = active_tts_lang
+
+    audio_bytes, audio_mime = await generate_speech_bytes(text, active_lang, tone_name)
+    if not audio_bytes:
+        return Response(status_code=204)
+    return Response(
+        content=audio_bytes,
+        media_type=audio_mime,
+        headers={"Cache-Control": "no-store"},
+    )
+
+
+@app.post("/api/chat/regenerate")
+async def regenerate_last_reply():
+    """Re-rolls the latest AI bubble while keeping the preceding user turn intact."""
+    global session_version
+    async with session_lock:
+        if (
+            len(conversation_history) < 2
+            or conversation_history[-1].get("role") != "model"
+            or conversation_history[-2].get("role") != "user"
+        ):
+            raise HTTPException(
+                status_code=400,
+                detail="Only the latest assistant reply with a preceding user message can be regenerated.",
+            )
+        start_version = session_version
+        full_history_snapshot = list(conversation_history)
+        history_before_pair = list(conversation_history[:-2])
+        user_msg_id = conversation_history[-2].get("id")
+        user_text = conversation_history[-2]["text"]
+        active_lang = active_tts_lang
+        char_prompt, openai_prompt = build_system_prompts(
+            active_lang,
+            memories=memory_store.items,
+            time_info=get_time_context(),
+            journal_entries=journal_store.items,
+        )
+        # Stateful Gemini needs its chat session rewound before re-sending user_text
+        if isinstance(llm_provider, GeminiProvider):
+            llm_provider.system_prompt = char_prompt
+            llm_provider.reset(history_before_pair)
+        else:
+            llm_provider.sync_system_prompt(history_before_pair, char_prompt)
+
+    try:
+        reply_text, expr_name, tone_name = await llm_provider.generate(
+            user_text, history_before_pair, openai_prompt
+        )
+        reply_text = reply_text.strip()
+        if not reply_text:
+            raise RuntimeError("LLM returned an empty reply.")
+
+        new_reply_id = make_msg_id()
+        async with session_lock:
+            if session_version != start_version:
+                return {"stale": True}
+            session_version += 1
+            regen_version = session_version
+            conversation_history[-1] = {
+                "id": new_reply_id,
+                "role": "model",
+                "text": reply_text,
+                "expression": expr_name,
+                "tone": tone_name,
+            }
+
+        audio_bytes, audio_mime = await generate_speech_bytes(reply_text, active_lang, tone_name)
+        async with session_lock:
+            if session_version != regen_version:
+                return {"stale": True}
+
+        meta = {
+            "reply": reply_text,
+            "expression": expr_name,
+            "tone": tone_name,
+            "user_msg_id": user_msg_id,
+            "reply_msg_id": new_reply_id,
+            "audio_mime": audio_mime,
+            "has_audio": bool(audio_bytes),
+        }
+        return _build_chat_response(meta, audio_bytes)
+
+    except Exception as exc:
+        # Roll back stateful Gemini session so it matches the untouched conversation_history
+        if isinstance(llm_provider, GeminiProvider):
+            async with session_lock:
+                if session_version == start_version:
+                    llm_provider.reset(full_history_snapshot)
+        print(f"[Regenerate Error | {ACTIVE_PROVIDER_KEY}] {exc}")
+        raise HTTPException(status_code=500, detail=f"{ACTIVE_PROVIDER_KEY} regenerate error: {exc}")
 
 class TtsLanguageRequest(BaseModel):
     language: str
@@ -1372,6 +1515,56 @@ async def delete_journal_entry(entry_id: str):
         raise HTTPException(status_code=404, detail="Diary entry not found.")
     return {"status": "ok", "entries": entries}
 
+class SettingsUpdateRequest(BaseModel):
+    rate_offset: int | None = None
+    pitch_offset: int | None = None
+    vad_min_silence: float | None = None
+    temperature: float | None = None
+    max_history_messages: int | None = None
+    debug_llm_logs: bool | None = None
+
+
+@app.get("/api/settings")
+async def get_settings():
+    async with session_lock:
+        active_lang = active_tts_lang
+        values = settings_store.get_effective()
+    preset = TTS_PRESETS[active_lang]
+    return {
+        "values": values,
+        "defaults": settings_store.defaults,
+        "specs": SETTING_SPECS,
+        "provider": ACTIVE_PROVIDER_KEY,
+        "active_language": active_lang,
+        "base_rate": preset["tts_rate"],
+        "base_pitch": preset["tts_pitch"],
+    }
+
+
+@app.patch("/api/settings")
+async def update_settings(request: SettingsUpdateRequest):
+    patch = request.model_dump(exclude_none=True)
+    try:
+        async with session_lock:
+            values = settings_store.update(patch)
+            llm_provider.apply_runtime_settings(
+                values["temperature"],
+                values["max_history_messages"],
+            )
+        return {"status": "ok", "values": values}
+    except ValueError as exc:
+        raise HTTPException(status_code=400, detail=str(exc))
+
+
+@app.post("/api/settings/reset")
+async def reset_settings():
+    async with session_lock:
+        values = settings_store.reset()
+        llm_provider.apply_runtime_settings(
+            values["temperature"],
+            values["max_history_messages"],
+        )
+    return {"status": "ok", "values": values}
 
 @app.get("/api/chat/export")
 async def export_chat():
@@ -1415,7 +1608,7 @@ async def import_chat(request: ImportChatRequest):
 @app.websocket("/ws/stt")
 async def websocket_stt(websocket: WebSocket):
     await websocket.accept()
-    vad = stt_engine.create_vad()
+    vad = stt_engine.create_vad(min_silence_duration=settings_store.get("vad_min_silence"))
 
     async def process_vad_segments() -> None:
         while not vad.empty():

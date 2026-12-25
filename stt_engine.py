@@ -94,12 +94,13 @@ class SenseVoiceEngine:
 
         return model_path, tokens_path, vad_path
 
-    def create_vad(self) -> sherpa_onnx.VoiceActivityDetector:
+    def create_vad(self, min_silence_duration: float | None = None):
         """Creates an isolated Silero Voice Activity Detector per browser session."""
         vad_config = sherpa_onnx.VadModelConfig()
         vad_config.silero_vad.model = str(self.vad_model_path)
         vad_config.silero_vad.threshold = 0.50
-        vad_config.silero_vad.min_silence_duration = 0.65   # <-- Change 0.55 to 3.0 seconds
+        silence_sec = 0.65 if min_silence_duration is None else max(0.35, min(1.5, float(min_silence_duration)))
+        vad_config.silero_vad.min_silence_duration = silence_sec
         vad_config.silero_vad.min_speech_duration = 0.25
         vad_config.silero_vad.max_speech_duration = 20.0   # Optional: bump from 20.0 to 30.0 for longer sentences
         vad_config.sample_rate = self.sample_rate

@@ -41,3 +41,6 @@ fx_test_*
 journal.json
 journal.json.tmp
 journal.corrupt.*.json
+user_settings.json
+user_settings.json.tmp
+user_settings.corrupt.*.json

@@ -143,6 +143,8 @@ VOICE_TONE_PRESETS = {
 LLM_PROVIDERS = {
     "gemini": {
         "type": "gemini",
+        # gemini-3.5-flash-lite
+        # gemma-4-31b-it
         "model": "gemini-3.5-flash-lite",
         "api_key_env": "GEMINI_API_KEY",
         "temperature": 0.9,

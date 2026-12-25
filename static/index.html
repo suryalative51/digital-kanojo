@@ -7,7 +7,7 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
     />
     <title>AI Companion — Frutiger Aero</title>
-    <link rel="stylesheet" href="/static/style.css?v=6" />
+    <link rel="stylesheet" href="/static/style.css?v=7" />
   </head>
   <body>
     <!-- Ambient Frutiger Aero Bokeh & Light Orbs -->
@@ -357,6 +357,121 @@
           aria-label="Saved diary recaps"
         ></ul>
       </div>
+
+      <div class="sidebar-section">
+        <button
+          type="button"
+          id="tuner-toggle-btn"
+          class="tuner-toggle-btn"
+          aria-expanded="false"
+          aria-controls="tuner-panel"
+        >
+          <span>Voice &amp; Brain Tuner</span>
+          <span id="tuner-chevron" aria-hidden="true">▾</span>
+        </button>
+        <div id="tuner-panel" class="tuner-panel hidden">
+          <div id="tuner-base-note" class="tuner-note"></div>
+
+          <label class="tuner-row">
+            <div class="tuner-label-line">
+              <span>Voice Rate Offset</span>
+              <span id="tuner-rate-val" class="tuner-val">+0%</span>
+            </div>
+            <input
+              type="range"
+              id="tuner-rate"
+              min="-20"
+              max="20"
+              step="1"
+              value="0"
+            />
+          </label>
+
+          <label class="tuner-row">
+            <div class="tuner-label-line">
+              <span>Voice Pitch Offset</span>
+              <span id="tuner-pitch-val" class="tuner-val">+0Hz</span>
+            </div>
+            <input
+              type="range"
+              id="tuner-pitch"
+              min="-15"
+              max="15"
+              step="1"
+              value="0"
+            />
+          </label>
+
+          <label class="tuner-row">
+            <div class="tuner-label-line">
+              <span>VAD Silence</span>
+              <span id="tuner-vad-val" class="tuner-val">0.65s</span>
+            </div>
+            <input
+              type="range"
+              id="tuner-vad"
+              min="0.35"
+              max="1.5"
+              step="0.05"
+              value="0.65"
+            />
+          </label>
+
+          <label class="tuner-row">
+            <div class="tuner-label-line">
+              <span>Temperature</span>
+              <span id="tuner-temp-val" class="tuner-val">0.70</span>
+            </div>
+            <input
+              type="range"
+              id="tuner-temp"
+              min="0"
+              max="1.5"
+              step="0.05"
+              value="0.7"
+            />
+          </label>
+
+          <label class="tuner-row">
+            <div class="tuner-label-line">
+              <span>History Window</span>
+              <span id="tuner-hist-val" class="tuner-val">12 msgs</span>
+            </div>
+            <input
+              type="range"
+              id="tuner-hist"
+              min="4"
+              max="40"
+              step="2"
+              value="12"
+            />
+          </label>
+
+          <label class="tuner-check-row">
+            <input type="checkbox" id="tuner-debug" />
+            <span>CLI Debug Logs</span>
+          </label>
+
+          <div class="journal-editor-actions">
+            <button
+              type="button"
+              id="tuner-save-btn"
+              class="journal-tool-btn primary"
+            >
+              Save
+            </button>
+            <button type="button" id="tuner-reset-btn" class="journal-tool-btn">
+              Defaults
+            </button>
+          </div>
+          <div
+            id="tuner-status"
+            class="memory-status"
+            role="status"
+            aria-live="polite"
+          ></div>
+        </div>
+      </div>
     </aside>
 
     <!-- Main Split-Screen Workspace -->
@@ -401,14 +516,16 @@
         <section id="chat-box" class="chat-box" aria-live="polite">
           <div class="message ai-msg welcome-msg">
             <span class="message-text">Hey there!</span>
-            <button
-              type="button"
-              class="msg-delete-btn"
-              title="Dismiss message"
-              aria-label="Dismiss message"
-            >
-              ×
-            </button>
+            <div class="msg-actions">
+              <button
+                type="button"
+                class="msg-action-btn msg-delete-btn"
+                title="Dismiss message"
+                aria-label="Dismiss message"
+              >
+                ×
+              </button>
+            </div>
           </div>
         </section>
 
@@ -799,7 +916,7 @@
 
     <!-- Modular Live2D Controller + Main App Logic -->
     <script src="/static/live2d-controller.js?v=5"></script>
-    <script src="/static/app.js?v=10"></script>
-    <script src="/static/features.js?v=4"></script>
+    <script src="/static/app.js?v=11"></script>
+    <script src="/static/features.js?v=5"></script>
   </body>
 </html>

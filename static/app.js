@@ -63,6 +63,51 @@ let isRecording = false;
 let isSpeaking = false;
 let chatRequestVersion = 0;
 let activeChatController = null;
+let activeReplayController = null;
+let activeReplayMsgId = null;
+
+function abortPendingReplay() {
+  if (activeReplayController) {
+    activeReplayController.abort();
+    activeReplayController = null;
+    activeReplayMsgId = null;
+  }
+}
+
+async function parseChatResponse(response) {
+  const contentType = (
+    response.headers.get("content-type") || ""
+  ).toLowerCase();
+  if (!response.ok) {
+    let detail = "Server error";
+    if (contentType.includes("application/json")) {
+      const errJson = await response.json().catch(() => null);
+      if (errJson?.detail) detail = errJson.detail;
+    } else {
+      const errText = await response.text().catch(() => "");
+      if (errText) detail = errText.slice(0, 200);
+    }
+    throw new Error(detail);
+  }
+
+  if (contentType.includes("application/octet-stream")) {
+    const rawBuf = await response.arrayBuffer();
+    if (rawBuf.byteLength < 4)
+      throw new Error("Incomplete binary chat response.");
+    const metaLen = new DataView(rawBuf).getUint32(0, false);
+    if (4 + metaLen > rawBuf.byteLength)
+      throw new Error("Corrupted binary chat header.");
+    const data = JSON.parse(
+      utf8Decoder.decode(new Uint8Array(rawBuf, 4, metaLen))
+    );
+    const audioBytes =
+      rawBuf.byteLength > 4 + metaLen ? rawBuf.slice(4 + metaLen) : null;
+    return { data, audioBytes };
+  }
+
+  return { data: await response.json(), audioBytes: null };
+}
+
 const CHAT_TIMEOUT_MS = 65000; // Covers backend 45s LLM + 15s TTS + small network buffer
 
 function abortPendingChat() {
@@ -131,6 +176,7 @@ ttsLangToggleBtn.addEventListener("click", async () => {
   micBtn.disabled = true;
   mobileMicBtn.disabled = true;
   closeFlushingSocket(); // Drop any stale flush from the previous language
+  abortPendingReplay();
   stopCurrentAudio();
   try {
     const res = await fetch("/api/tts-language", {
@@ -231,31 +277,79 @@ function updateFloatingBubble(text, sender) {
   floatingChatBubble.classList.remove("hidden");
 }
 
-function appendMessage(text, sender, updateFloating = true, msgId = null) {
+function appendMessage(
+  text,
+  sender,
+  updateFloating = true,
+  msgId = null,
+  expression = null
+) {
   const msgDiv = document.createElement("div");
   msgDiv.classList.add("message", sender === "user" ? "user-msg" : "ai-msg");
   if (msgId) msgDiv.dataset.msgId = msgId;
+  if (expression) msgDiv.dataset.expression = expression;
 
   const textSpan = document.createElement("span");
   textSpan.className = "message-text";
   textSpan.textContent = text;
 
+  const actionsDiv = document.createElement("div");
+  actionsDiv.className = "msg-actions";
+
+  if (sender !== "user" && msgId) {
+    const regenBtn = document.createElement("button");
+    regenBtn.type = "button";
+    regenBtn.className = "msg-action-btn msg-regen-btn";
+    regenBtn.title = "Regenerate reply";
+    regenBtn.setAttribute("aria-label", "Regenerate reply");
+    regenBtn.textContent = "↻";
+    actionsDiv.appendChild(regenBtn);
+
+    const replayBtn = document.createElement("button");
+    replayBtn.type = "button";
+    replayBtn.className = "msg-action-btn msg-replay-btn";
+    replayBtn.title = "Replay voice";
+    replayBtn.setAttribute("aria-label", "Replay voice");
+    replayBtn.textContent = "🔊";
+    actionsDiv.appendChild(replayBtn);
+  }
+
   const delBtn = document.createElement("button");
   delBtn.type = "button";
-  delBtn.className = "msg-delete-btn";
+  delBtn.className = "msg-action-btn msg-delete-btn";
   delBtn.title = msgId ? "Delete message" : "Dismiss message";
   delBtn.setAttribute("aria-label", delBtn.title);
   delBtn.textContent = "×";
+  actionsDiv.appendChild(delBtn);
 
   msgDiv.appendChild(textSpan);
-  msgDiv.appendChild(delBtn);
+  msgDiv.appendChild(actionsDiv);
   chatBox.appendChild(msgDiv);
   chatBox.scrollTop = chatBox.scrollHeight;
 
+  updateRegenButtonVisibility();
   if (updateFloating) {
     updateFloatingBubble(text, sender);
   }
   return msgDiv;
+}
+
+function updateRegenButtonVisibility() {
+  // Show Regenerate only on the last persisted bubble when it's an AI reply
+  const regenBtns = chatBox.querySelectorAll(".msg-regen-btn");
+  for (const btn of regenBtns) btn.classList.add("hidden");
+
+  const persisted = chatBox.querySelectorAll(".message[data-msg-id]");
+  if (persisted.length < 2) return;
+  const last = persisted[persisted.length - 1];
+  const prev = persisted[persisted.length - 2];
+  if (
+    last.classList.contains("ai-msg") &&
+    prev.classList.contains("user-msg")
+  ) {
+    const btn = last.querySelector(".msg-regen-btn");
+    if (btn) btn.classList.remove("hidden");
+  }
 }
 
 function syncLatestSubtitleFromDom() {
@@ -277,22 +371,142 @@ function syncLatestSubtitleFromDom() {
   }
 }
 
-chatBox.addEventListener("click", async (e) => {
-  const delBtn = e.target.closest(".msg-delete-btn");
-  if (!delBtn) return;
-  const msgEl = delBtn.closest(".message");
-  if (!msgEl) return;
-  if (isProcessing || isChangingTtsLang || isSessionMutationPending) return;
+async function handleReplayMessage(msgEl, msgId) {
+  abortPendingReplay();
+  stopCurrentAudio();
 
+  const controller = new AbortController();
+  activeReplayController = controller;
+  activeReplayMsgId = msgId;
+  const timer = setTimeout(() => controller.abort(), 20000);
+  voiceStatus.textContent = "Synthesizing...";
+
+  try {
+    const res = await fetch(
+      `/api/chat/messages/${encodeURIComponent(msgId)}/replay`,
+      {
+        method: "POST",
+        signal: controller.signal,
+      }
+    );
+    if (activeReplayController !== controller) return;
+
+    if (res.status === 204) {
+      voiceStatus.textContent = "Audio Unavailable";
+      return;
+    }
+    if (!res.ok) {
+      const errJson = await res.json().catch(() => null);
+      throw new Error(errJson?.detail || "Replay failed.");
+    }
+    const audioBytes = await res.arrayBuffer();
+    if (activeReplayController !== controller) return;
+
+    if (msgEl.dataset.expression) {
+      live2d.setExpression(msgEl.dataset.expression, 0);
+    }
+    playBinaryAudio(audioBytes);
+    lastSpokenMsgEl = msgEl;
+  } catch (err) {
+    if (activeReplayController !== controller) return;
+    if (err.name !== "AbortError") {
+      console.error("[Replay Error]", err);
+      voiceStatus.textContent = "Replay Error";
+    }
+  } finally {
+    clearTimeout(timer);
+    if (activeReplayController === controller) {
+      activeReplayController = null;
+      activeReplayMsgId = null;
+    }
+  }
+}
+
+async function handleRegenerateMessage(msgEl) {
+  if (isProcessing || isChangingTtsLang || isSessionMutationPending) return;
+  abortPendingReplay();
+  stopCurrentAudio();
+
+  const requestVersion = ++chatRequestVersion;
+  setUIState(true, "Regenerating...");
+
+  const controller = new AbortController();
+  activeChatController = controller;
+  let timedOut = false;
+  const fetchTimer = setTimeout(() => {
+    timedOut = true;
+    controller.abort();
+  }, CHAT_TIMEOUT_MS);
+
+  try {
+    const response = await fetch("/api/chat/regenerate", {
+      method: "POST",
+      signal: controller.signal,
+    });
+    const { data, audioBytes } = await parseChatResponse(response);
+    if (requestVersion !== chatRequestVersion || data.stale) return;
+
+    const textEl = msgEl.querySelector(".message-text");
+    if (textEl) textEl.textContent = data.reply;
+    if (data.reply_msg_id) msgEl.dataset.msgId = data.reply_msg_id;
+    if (data.expression) msgEl.dataset.expression = data.expression;
+    else delete msgEl.dataset.expression;
+
+    syncLatestSubtitleFromDom();
+
+    const hasAudio = Boolean(audioBytes && audioBytes.byteLength > 0);
+    if (data.expression) {
+      live2d.setExpression(data.expression, hasAudio ? 0 : 3000);
+    }
+    if (hasAudio) {
+      playBinaryAudio(audioBytes);
+      lastSpokenMsgEl = msgEl;
+    }
+  } catch (error) {
+    if (requestVersion !== chatRequestVersion) return;
+    const msg = timedOut
+      ? "Regenerate timed out. Please try again."
+      : error.message;
+    alert("Regenerate failed: " + msg);
+  } finally {
+    clearTimeout(fetchTimer);
+    if (requestVersion === chatRequestVersion) {
+      activeChatController = null;
+      setUIState(false, "Online");
+      updateRegenButtonVisibility();
+    }
+  }
+}
+
+chatBox.addEventListener("click", async (e) => {
+  const actionBtn = e.target.closest(".msg-action-btn");
+  if (!actionBtn) return;
+  const msgEl = actionBtn.closest(".message");
+  if (!msgEl) return;
+
+  if (isProcessing || isChangingTtsLang || isSessionMutationPending) return;
   const msgId = msgEl.dataset.msgId;
+
+  if (actionBtn.classList.contains("msg-replay-btn")) {
+    if (msgId) handleReplayMessage(msgEl, msgId);
+    return;
+  }
+
+  if (actionBtn.classList.contains("msg-regen-btn")) {
+    if (msgId) handleRegenerateMessage(msgEl);
+    return;
+  }
+
+  if (!actionBtn.classList.contains("msg-delete-btn")) return;
+
   const promptText = msgId
     ? "Delete this message from the chat and AI context?"
     : "Dismiss this message?";
   if (!confirm(promptText)) return;
 
-  // Local-only bubbles (welcome / errors) never touch the server
   if (!msgId) {
     msgEl.remove();
+    updateRegenButtonVisibility();
     syncLatestSubtitleFromDom();
     return;
   }
@@ -306,11 +520,13 @@ chatBox.addEventListener("click", async (e) => {
     const data = await res.json();
     if (!res.ok) throw new Error(data.detail || "Could not delete message.");
 
+    if (activeReplayMsgId === msgId) abortPendingReplay();
     if (msgEl === lastSpokenMsgEl) {
       stopCurrentAudio();
       lastSpokenMsgEl = null;
     }
     msgEl.remove();
+    updateRegenButtonVisibility();
     syncLatestSubtitleFromDom();
     live2d.showReactionBadge("Message deleted");
   } catch (err) {
@@ -512,7 +728,10 @@ async function sendMessageToBackend(messageText) {
   } catch (error) {
     console.warn("[Audio Context Unavailable]", error);
   }
+
   stopCurrentAudio();
+  abortPendingReplay();
+
   const userMsgEl = appendMessage(trimmed, "user");
   if (window.updateCallSubtitle) window.updateCallSubtitle(trimmed, "user");
   userInput.value = "";
@@ -534,62 +753,32 @@ async function sendMessageToBackend(messageText) {
       signal: controller.signal,
     });
 
-    let data;
-    let audioBytes = null;
-    const contentType = (
-      response.headers.get("content-type") || ""
-    ).toLowerCase();
-
-    if (!response.ok) {
-      let detail = "Server error";
-      if (contentType.includes("application/json")) {
-        const errJson = await response.json().catch(() => null);
-        if (errJson?.detail) detail = errJson.detail;
-      } else {
-        const errText = await response.text().catch(() => "");
-        if (errText) detail = errText.slice(0, 200);
-      }
-      throw new Error(detail);
-    }
-
-    if (contentType.includes("application/octet-stream")) {
-      const rawBuf = await response.arrayBuffer();
-      if (rawBuf.byteLength < 4) {
-        throw new Error("Incomplete binary chat response.");
-      }
-      const metaLen = new DataView(rawBuf).getUint32(0, false);
-      if (4 + metaLen > rawBuf.byteLength) {
-        throw new Error("Corrupted binary chat header.");
-      }
-      data = JSON.parse(utf8Decoder.decode(new Uint8Array(rawBuf, 4, metaLen)));
-      if (rawBuf.byteLength > 4 + metaLen) {
-        // slice() detaches cleanly from rawBuf so JSON bytes can be GC'd right after decode
-        audioBytes = rawBuf.slice(4 + metaLen);
-      }
-    } else {
-      data = await response.json();
-    }
+    const { data, audioBytes } = await parseChatResponse(response);
 
     if (data.stale) return; // Ignored because user reset or imported mid-reply
 
     if (userMsgEl && data.user_msg_id) {
       userMsgEl.dataset.msgId = data.user_msg_id;
     }
+
     const aiMsgEl = appendMessage(
       data.reply,
       "ai",
       true,
-      data.reply_msg_id || null
+      data.reply_msg_id || null,
+      data.expression || null
     );
 
-    if (window.updateCallSubtitle)
+    if (window.updateCallSubtitle) {
       window.updateCallSubtitle(data.reply, "assistant");
+    }
 
     const hasAudio = Boolean(audioBytes && audioBytes.byteLength > 0);
     if (data.expression) {
       const fallbackDelay = hasAudio ? 0 : 3000;
       live2d.setExpression(data.expression, fallbackDelay);
     }
+
     if (hasAudio) {
       playBinaryAudio(audioBytes);
       lastSpokenMsgEl = aiMsgEl; // Set after playBinaryAudio's internal stopCurrentAudio()
@@ -597,12 +786,15 @@ async function sendMessageToBackend(messageText) {
   } catch (error) {
     // Ignore errors from requests superseded by Reset or Import
     if (requestVersion !== chatRequestVersion) return;
+
     const errMsg = timedOut
       ? "Error: Request timed out. Please try again."
       : "Error: " + error.message;
+
     appendMessage(errMsg, "ai");
-    if (window.updateCallSubtitle)
+    if (window.updateCallSubtitle) {
       window.updateCallSubtitle(errMsg, "assistant");
+    }
   } finally {
     clearTimeout(fetchTimer);
     if (requestVersion === chatRequestVersion) {
@@ -637,6 +829,7 @@ resetChatBtn.addEventListener("click", async () => {
 
     chatRequestVersion++;
     abortPendingChat();
+    abortPendingReplay();
     lastSpokenMsgEl = null;
     chatBox.innerHTML = "";
     appendMessage(
@@ -706,12 +899,16 @@ importChatInput.addEventListener("change", async () => {
     if (!res.ok) throw new Error(data.detail || "Could not import chat.");
 
     chatRequestVersion++;
+
+    abortPendingChat();
+    abortPendingReplay();
+
     lastSpokenMsgEl = null;
     chatBox.innerHTML = "";
     const restored = data.messages || [];
     restored.forEach((m) => {
       const sender = m.role === "user" ? "user" : "ai";
-      appendMessage(m.text, sender, false, m.id || null);
+      appendMessage(m.text, sender, false, m.id || null, m.expression || null);
     });
 
     if (restored.length > 0) {

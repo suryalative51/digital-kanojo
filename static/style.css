@@ -761,7 +761,7 @@ body.dark-mode .sidebar-action-btn.danger {
 .message {
   position: relative;
   max-width: 85%;
-  padding: 11px 30px 11px 15px; /* Reserves space so the × button never covers text */
+  padding: 10px 14px 6px;
   border-radius: 20px;
   line-height: 1.46;
   font-size: 0.94rem;
@@ -770,23 +770,58 @@ body.dark-mode .sidebar-action-btn.danger {
   animation: bubble-pop 0.2s cubic-bezier(0.22, 1, 0.36, 1);
 }
 
-.msg-delete-btn {
-  position: absolute;
-  top: 6px;
-  right: 7px;
-  width: 20px;
-  height: 20px;
+.msg-actions {
+  display: flex;
+  justify-content: flex-end;
+  align-items: center;
+  gap: 6px;
+  margin-top: 3px;
+  opacity: 0;
+  transition: opacity 0.14s ease;
+}
+
+.message:hover .msg-actions,
+.message:focus-within .msg-actions {
+  opacity: 0.82;
+}
+
+.msg-action-btn {
+  width: 22px;
+  height: 22px;
   border: none;
   border-radius: 50%;
   background: transparent;
   color: inherit;
-  font-size: 0.95rem;
+  font-size: 0.8rem;
   line-height: 1;
   display: grid;
   place-items: center;
   cursor: pointer;
-  opacity: 0;
-  transition: opacity 0.14s ease, background 0.14s ease;
+  transition: background 0.14s ease, transform 0.12s ease;
+}
+
+.msg-action-btn:hover {
+  background: rgba(255, 255, 255, 0.26);
+  transform: scale(1.08);
+}
+
+.msg-delete-btn {
+  font-size: 0.95rem;
+}
+
+.msg-delete-btn:hover {
+  background: rgba(255, 86, 108, 0.84);
+  color: #fff;
+}
+
+.msg-action-btn.hidden {
+  display: none;
+}
+
+@media (hover: none), (max-width: 820px) {
+  .msg-actions {
+    opacity: 0.62;
+  }
 }
 
 .message:hover .msg-delete-btn,
@@ -1490,6 +1525,71 @@ body[data-time="late_night"] .aero-time-wash {
 
 .journal-actions {
   align-self: flex-end;
+}
+
+/* ==========================================================================
+   2C. VOICE & BRAIN TUNER (SIDEBAR)
+   ========================================================================== */
+.tuner-toggle-btn {
+  width: 100%;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  padding: 6px 2px;
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.88;
+  cursor: pointer;
+}
+
+.tuner-panel {
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+  margin-top: 6px;
+}
+
+.tuner-note {
+  font-size: 0.7rem;
+  opacity: 0.75;
+}
+
+.tuner-row {
+  display: flex;
+  flex-direction: column;
+  gap: 3px;
+}
+
+.tuner-label-line {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.75rem;
+  font-weight: 600;
+}
+
+.tuner-val {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.9;
+}
+
+.tuner-row input[type="range"] {
+  width: 100%;
+  accent-color: #24b6ff;
+  cursor: pointer;
+}
+
+.tuner-check-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  font-size: 0.77rem;
+  font-weight: 600;
+  cursor: pointer;
 }
 
 /* ==========================================================================
