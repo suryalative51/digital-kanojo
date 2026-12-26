@@ -65,6 +65,10 @@ let chatRequestVersion = 0;
 let activeChatController = null;
 let activeReplayController = null;
 let activeReplayMsgId = null;
+const sttToggleBtn = document.getElementById("stt-toggle-btn");
+const sttModeHint = document.getElementById("stt-mode-hint");
+let sttEnabled = false; // Synced from GET /api/stt on startup
+let sttSwitching = false;
 
 function abortPendingReplay() {
   if (activeReplayController) {
@@ -194,7 +198,7 @@ ttsLangToggleBtn.addEventListener("click", async () => {
     alert("Language switch failed: " + err.message);
   } finally {
     isChangingTtsLang = false;
-    const lock = isProcessing || isSessionMutationPending;
+    const lock = isProcessing || isSessionMutationPending || sttSwitching;
     micBtn.disabled = lock;
     mobileMicBtn.disabled = lock;
     ttsLangToggleBtn.disabled = lock || isRecording || isStartingMic;
@@ -541,7 +545,8 @@ function setUIState(locked, statusLabel) {
   isProcessing = locked;
   userInput.disabled = locked || isSessionMutationPending;
   sendBtn.disabled = locked || isSessionMutationPending;
-  const micLocked = locked || isSessionMutationPending || isChangingTtsLang;
+  const micLocked =
+    locked || isSessionMutationPending || isChangingTtsLang || sttSwitching;
   micBtn.disabled = micLocked;
   mobileMicBtn.disabled = micLocked;
   ttsLangToggleBtn.disabled = micLocked || isRecording || isStartingMic;
@@ -1050,9 +1055,23 @@ async function startMicStream() {
     isChangingTtsLang ||
     isSessionMutationPending ||
     isRecording ||
-    isStartingMic
+    isStartingMic ||
+    sttSwitching
   )
     return;
+
+  if (!sttEnabled) {
+    const turnOn = confirm(
+      "Speech recognition (STT) is OFF to save RAM. Turn it ON now?"
+    );
+    if (!turnOn) return;
+    const ok = await setSttEnabled(true);
+    if (ok) {
+      // Let the user tap cleanly once loaded (avoids mobile Firefox autoplay/gesture drop)
+      live2d.showReactionBadge("STT ready — tap mic to talk");
+    }
+    return;
+  }
 
   if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
     alert("Microphone access requires localhost or HTTPS in your browser.");
@@ -1079,11 +1098,14 @@ async function startMicStream() {
       if (socket !== sttSocket && socket !== flushingSocket) return;
       try {
         const payload = JSON.parse(event.data);
-        if (payload.type === "flushed") {
+        if (payload.type === "error") {
+          stopMicStream(false);
+          loadSttStatus();
+          return;
+        } else if (payload.type === "flushed") {
           closeFlushingSocket(socket);
           return;
-        }
-        if (payload.type === "final" && payload.text) {
+        } else if (payload.type === "final" && payload.text) {
           const spokenText = payload.text.trim();
           if (!spokenText) return;
           if (isProcessing || isChangingTtsLang || isSessionMutationPending) {
@@ -1201,7 +1223,8 @@ function toggleMicrophone() {
     isProcessing ||
     isChangingTtsLang ||
     isSessionMutationPending ||
-    isStartingMic
+    isStartingMic ||
+    sttSwitching
   )
     return;
   if (isRecording) {
@@ -1213,3 +1236,98 @@ function toggleMicrophone() {
 
 micBtn.addEventListener("click", toggleMicrophone);
 mobileMicBtn.addEventListener("click", toggleMicrophone);
+
+// ======================================================================
+// 10. LAZY STT ON/OFF TOGGLE (Saves RAM & battery in chat-only mode)
+// ======================================================================
+function updateSttUI(overrideHint = null) {
+  const micLocked =
+    isProcessing ||
+    isSessionMutationPending ||
+    isChangingTtsLang ||
+    sttSwitching;
+  micBtn.disabled = micLocked;
+  mobileMicBtn.disabled = micLocked;
+
+  const isOff = !sttEnabled && !sttSwitching;
+  micBtn.classList.toggle("stt-off", isOff);
+  mobileMicBtn.classList.toggle("stt-off", isOff);
+
+  const micTitle = sttSwitching
+    ? "Updating speech recognition..."
+    : isOff
+    ? "STT is OFF — tap to enable"
+    : "Tap to speak";
+  micBtn.title = micTitle;
+  mobileMicBtn.title = micTitle;
+
+  if (sttToggleBtn) {
+    sttToggleBtn.disabled = sttSwitching;
+    sttToggleBtn.classList.toggle("primary", sttEnabled && !sttSwitching);
+    sttToggleBtn.setAttribute("aria-pressed", String(sttEnabled));
+    sttToggleBtn.textContent = sttSwitching ? "..." : sttEnabled ? "ON" : "OFF";
+  }
+
+  if (sttModeHint) {
+    if (overrideHint) {
+      sttModeHint.textContent = overrideHint;
+    } else if (sttSwitching) {
+      sttModeHint.textContent = "Updating model...";
+    } else {
+      sttModeHint.textContent = sttEnabled
+        ? "SenseVoice loaded in RAM"
+        : "Unloaded (chat-only mode)";
+    }
+  }
+}
+
+async function loadSttStatus() {
+  try {
+    const res = await fetch("/api/stt");
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to check STT status.");
+    sttEnabled = Boolean(data.enabled);
+    sttSwitching = Boolean(data.switching);
+    updateSttUI();
+  } catch (err) {
+    console.warn("[STT Status Error]", err);
+    updateSttUI("Status unavailable");
+  }
+}
+
+async function setSttEnabled(nextEnabled) {
+  if (sttSwitching) return false;
+  if (!nextEnabled && isStartingMic) return false;
+  // Stop recording right away so the phone mic releases immediately
+  if (!nextEnabled && isRecording) stopMicStream(false);
+
+  sttSwitching = true;
+  updateSttUI(nextEnabled ? "Loading SenseVoice..." : "Unloading model...");
+  try {
+    const res = await fetch("/api/stt", {
+      method: "POST",
+      headers: { "Content-Type": "application/json" },
+      body: JSON.stringify({ enabled: Boolean(nextEnabled) }),
+    });
+    const data = await res.json();
+    if (!res.ok) throw new Error(data.detail || "Failed to switch STT.");
+    sttEnabled = Boolean(data.enabled);
+    live2d.showReactionBadge(sttEnabled ? "STT: ON" : "STT: OFF (Chat mode)");
+    return true;
+  } catch (err) {
+    alert("STT toggle failed: " + err.message);
+    await loadSttStatus();
+    return false;
+  } finally {
+    sttSwitching = false;
+    updateSttUI();
+  }
+}
+
+if (sttToggleBtn) {
+  sttToggleBtn.addEventListener("click", () => {
+    setSttEnabled(!sttEnabled);
+  });
+}
+
+loadSttStatus();

@@ -2,6 +2,7 @@ import asyncio
 import struct
 import json
 import re
+import gc
 import sys
 import time
 import uuid
@@ -818,9 +819,72 @@ DEFAULT_SETTINGS = {
     "temperature": float(PROVIDER_CFG.get("temperature", 0.7)),
     "max_history_messages": int(PROVIDER_CFG.get("max_history_messages", 12)),
     "debug_llm_logs": bool(DEBUG_LLM_LOGS),
+    "stt_enabled": False,
 }
 
 settings_store = SettingsStore("user_settings.json", defaults=DEFAULT_SETTINGS)
+
+# ---------------------------------------------------------------------------
+# LAZY STT ENGINE CONTROLLER (Load/unload SenseVoiceSmall on demand)
+# ---------------------------------------------------------------------------
+stt_engine: SenseVoiceEngine | None = None
+stt_lock = asyncio.Lock()            # Guards ONNX inference vs unload/load
+stt_toggle_lock = asyncio.Lock()     # Prevents rapid ON/OFF clicks from racing
+active_stt_sockets: set[WebSocket] = set()
+stt_is_switching = False
+
+
+async def load_stt_engine() -> None:
+    """Loads SenseVoiceSmall off the event loop so chat stays responsive."""
+    global stt_engine, stt_is_switching
+    async with stt_lock:
+        if stt_engine is not None:
+            return
+        stt_is_switching = True
+        try:
+            print("[STT] Loading SenseVoiceSmall model into RAM...")
+            engine = await asyncio.to_thread(SenseVoiceEngine)
+            stt_engine = engine
+            print("[STT] SenseVoiceSmall is ready.")
+        finally:
+            stt_is_switching = False
+
+
+async def unload_stt_engine() -> None:
+    """Closes active mic sockets, drops model references, and frees RAM."""
+    global stt_engine, stt_is_switching
+    # Close open /ws/stt sockets first so they exit receive() cleanly
+    sockets_to_close = list(active_stt_sockets)
+    active_stt_sockets.clear()
+    for ws in sockets_to_close:
+        try:
+            await ws.close(code=1000, reason="STT disabled")
+        except Exception:
+            pass
+
+    # Waiting on stt_lock ensures no thread is mid-decode before freeing ONNX
+    async with stt_lock:
+        if stt_engine is None:
+            return
+        stt_is_switching = True
+        try:
+            old_engine = stt_engine
+            stt_engine = None
+            del old_engine
+            gc.collect()
+            print("[STT] Unloaded SenseVoiceSmall (chat-only mode).")
+        finally:
+            stt_is_switching = False
+
+
+async def transcribe_with_lock(samples) -> str:
+    """Runs STT safely so unloading cannot free the model mid-transcription."""
+    async with stt_lock:
+        engine = stt_engine
+        if engine is None or not settings_store.get("stt_enabled"):
+            return ""
+        return await asyncio.to_thread(engine.transcribe_samples, samples)
+
 _init_char_prompt, _ = build_system_prompts(
     active_tts_lang,
     memories=memory_store.items,
@@ -837,7 +901,6 @@ conversation_history: list[dict] = []
 session_version: int = 0
 session_lock = asyncio.Lock()
 
-stt_engine = SenseVoiceEngine(models_dir="models/stt", num_threads=2)
 voice_fx = VoiceFXProcessor()
 
 
@@ -852,7 +915,12 @@ async def lifespan(_app: FastAPI):
     print(f"[Memory] Loaded       : {len(memory_store.items)}/{MAX_MEMORIES} core memories")
     print(f"[Journal] Loaded      : {len(journal_store.items)}/{MAX_JOURNAL_ENTRIES} diary entries")
     print(f"[Debug] LLM CLI Logs  : {'ON' if is_debug_llm_logs() else 'OFF'}")
+    if settings_store.get("stt_enabled"):
+        await load_stt_engine()
+    else:
+        print("[STT] Disabled in settings (chat-only mode; model not loaded).")
     yield
+    await unload_stt_engine()
     await llm_provider.close()
 
 
@@ -1523,6 +1591,44 @@ class SettingsUpdateRequest(BaseModel):
     max_history_messages: int | None = None
     debug_llm_logs: bool | None = None
 
+class SttToggleRequest(BaseModel):
+    enabled: bool
+
+
+@app.get("/api/stt")
+async def get_stt_status():
+    return {
+        "enabled": bool(settings_store.get("stt_enabled")),
+        "loaded": stt_engine is not None,
+        "switching": stt_is_switching,
+    }
+
+
+@app.post("/api/stt")
+async def toggle_stt(request: SttToggleRequest):
+    """Turns SenseVoiceSmall ON or OFF safely and saves your choice."""
+    target = bool(request.enabled)
+    async with stt_toggle_lock:
+        if target:
+            # Load first so user_settings.json stays False if loading fails
+            try:
+                await load_stt_engine()
+            except Exception as exc:
+                print(f"[STT Error] Could not load model: {exc}")
+                raise HTTPException(status_code=500, detail=f"Failed to load STT model: {exc}")
+            async with session_lock:
+                settings_store.update({"stt_enabled": True})
+        else:
+            # Flip setting off first so new /ws/stt connections reject right away
+            async with session_lock:
+                settings_store.update({"stt_enabled": False})
+            await unload_stt_engine()
+
+        return {
+            "status": "ok",
+            "enabled": bool(settings_store.get("stt_enabled")),
+            "loaded": stt_engine is not None,
+        }
 
 @app.get("/api/settings")
 async def get_settings():
@@ -1559,7 +1665,11 @@ async def update_settings(request: SettingsUpdateRequest):
 @app.post("/api/settings/reset")
 async def reset_settings():
     async with session_lock:
+        # Keep the user's current STT ON/OFF choice intact when resetting sliders
+        keep_stt = bool(settings_store.get("stt_enabled"))
         values = settings_store.reset()
+        if values.get("stt_enabled") != keep_stt:
+            values = settings_store.update({"stt_enabled": keep_stt})
         llm_provider.apply_runtime_settings(
             values["temperature"],
             values["max_history_messages"],
@@ -1608,14 +1718,20 @@ async def import_chat(request: ImportChatRequest):
 @app.websocket("/ws/stt")
 async def websocket_stt(websocket: WebSocket):
     await websocket.accept()
-    vad = stt_engine.create_vad(min_silence_duration=settings_store.get("vad_min_silence"))
+    async with stt_lock:
+        if stt_engine is None or not settings_store.get("stt_enabled"):
+            await websocket.send_json({"type": "error", "message": "STT is turned off."})
+            await websocket.close(code=1000, reason="STT disabled")
+            return
+        vad = stt_engine.create_vad(min_silence_duration=settings_store.get("vad_min_silence"))
+        active_stt_sockets.add(websocket)
 
     async def process_vad_segments() -> None:
         while not vad.empty():
             segment = vad.front
             samples = list(segment.samples)
             vad.pop()
-            transcript = await asyncio.to_thread(stt_engine.transcribe_samples, samples)
+            transcript = await transcribe_with_lock(stt_engine.transcribe_samples, samples)
             if transcript:
                 await websocket.send_json({"type": "final", "text": transcript})
 
@@ -1641,6 +1757,8 @@ async def websocket_stt(websocket: WebSocket):
         pass
     except Exception as ws_err:
         print(f"[STT WebSocket Error] {ws_err}")
+    finally:
+        active_stt_sockets.discard(websocket)
 
 
 app.mount("/static", StaticFiles(directory="static"), name="static")

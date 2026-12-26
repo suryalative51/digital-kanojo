@@ -19,7 +19,6 @@ dependencies = [
     "scipy>=1.18.1",
     "sherpa-onnx>=2.0.4",
     "uvicorn>=0.57.0",
-    "vosk>=0.3.45",
     "websockets>=17.4",
 ]
 

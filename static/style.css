@@ -1849,3 +1849,33 @@ body.call-mode .call-mode-overlay {
     transition: none !important;
   }
 }
+
+/* ==========================================================================
+   STT ON/OFF TOGGLE (SIDEBAR + DIMMED MIC STATE)
+   ========================================================================== */
+.stt-toggle-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+}
+
+.stt-toggle-info {
+  min-width: 0;
+}
+
+.stt-mode-hint {
+  font-size: 0.72rem;
+  opacity: 0.78;
+  margin-top: 2px;
+}
+
+.stt-toggle-btn {
+  flex: 0 0 auto;
+  min-width: 58px;
+}
+
+.stt-off {
+  opacity: 0.55;
+  filter: grayscale(0.5);
+}

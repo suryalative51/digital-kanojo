@@ -18,6 +18,7 @@ SETTING_SPECS: dict[str, dict[str, Any]] = {
     "temperature": {"type": "float", "min": 0.0, "max": 1.50, "step": 0.05},
     "max_history_messages": {"type": "int", "min": 4, "max": 40, "step": 2},
     "debug_llm_logs": {"type": "bool"},
+    "stt_enabled": {"type": "bool"},
 }
 
 

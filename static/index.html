@@ -7,7 +7,7 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
     />
     <title>AI Companion — Frutiger Aero</title>
-    <link rel="stylesheet" href="/static/style.css?v=7" />
+    <link rel="stylesheet" href="/static/style.css?v=8" />
   </head>
   <body>
     <!-- Ambient Frutiger Aero Bokeh & Light Orbs -->
@@ -356,6 +356,26 @@
           class="memory-list journal-list"
           aria-label="Saved diary recaps"
         ></ul>
+      </div>
+
+      <div class="sidebar-section">
+        <div class="stt-toggle-row">
+          <div class="stt-toggle-info">
+            <div class="sidebar-section-label">Speech Recognition (STT)</div>
+            <div id="stt-mode-hint" class="stt-mode-hint">
+              Checking status...
+            </div>
+          </div>
+          <button
+            type="button"
+            id="stt-toggle-btn"
+            class="journal-tool-btn stt-toggle-btn"
+            aria-pressed="false"
+            disabled
+          >
+            ...
+          </button>
+        </div>
       </div>
 
       <div class="sidebar-section">
@@ -916,7 +936,7 @@
 
     <!-- Modular Live2D Controller + Main App Logic -->
     <script src="/static/live2d-controller.js?v=5"></script>
-    <script src="/static/app.js?v=11"></script>
+    <script src="/static/app.js?v=12"></script>
     <script src="/static/features.js?v=5"></script>
   </body>
 </html>
