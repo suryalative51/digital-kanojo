@@ -7,7 +7,7 @@
       content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no"
     />
     <title>AI Companion — Frutiger Aero</title>
-    <link rel="stylesheet" href="/static/style.css?v=8" />
+    <link rel="stylesheet" href="/static/style.css?v=10" />
   </head>
   <body>
     <!-- Ambient Frutiger Aero Bokeh & Light Orbs -->
@@ -379,6 +379,25 @@
       </div>
 
       <div class="sidebar-section">
+        <div class="stt-toggle-row">
+          <div class="stt-toggle-info">
+            <div class="sidebar-section-label">Lite Glass (No Blur)</div>
+            <div id="lite-glass-hint" class="stt-mode-hint">
+              Light blur active
+            </div>
+          </div>
+          <button
+            type="button"
+            id="lite-glass-btn"
+            class="journal-tool-btn stt-toggle-btn"
+            aria-pressed="false"
+          >
+            OFF
+          </button>
+        </div>
+      </div>
+
+      <div class="sidebar-section">
         <button
           type="button"
           id="tuner-toggle-btn"
@@ -534,7 +553,7 @@
         </header>
 
         <section id="chat-box" class="chat-box" aria-live="polite">
-          <div class="message ai-msg welcome-msg">
+          <!-- <div class="message ai-msg welcome-msg">
             <span class="message-text">Hey there!</span>
             <div class="msg-actions">
               <button
@@ -546,7 +565,7 @@
                 ×
               </button>
             </div>
-          </div>
+          </div> -->
         </section>
 
         <!-- Live Microphone Volume Meter (Desktop / Open Chat) -->
@@ -716,6 +735,129 @@
             accept="image/*"
             class="hidden"
           />
+
+          <div id="l2d-perf-panel" class="l2d-perf-panel">
+            <div class="l2d-perf-header">
+              <span class="l2d-perf-title">Performance Tuning</span>
+              <button
+                type="button"
+                id="l2d-perf-defaults-btn"
+                class="l2d-perf-link-btn"
+              >
+                Defaults
+              </button>
+            </div>
+
+            <label class="l2d-perf-row">
+              <div class="l2d-perf-label-line">
+                <span>Active FPS</span>
+                <span id="l2d-perf-active-fps-val" class="l2d-perf-val"
+                  >24 fps</span
+                >
+              </div>
+              <input
+                type="range"
+                id="l2d-perf-active-fps"
+                min="12"
+                max="60"
+                step="1"
+                value="24"
+              />
+            </label>
+
+            <label class="l2d-perf-row">
+              <div class="l2d-perf-label-line">
+                <span>Idle FPS</span>
+                <span id="l2d-perf-idle-fps-val" class="l2d-perf-val"
+                  >15 fps</span
+                >
+              </div>
+              <input
+                type="range"
+                id="l2d-perf-idle-fps"
+                min="5"
+                max="60"
+                step="1"
+                value="15"
+              />
+            </label>
+
+            <label class="l2d-perf-row">
+              <div class="l2d-perf-label-line">
+                <span>Render Resolution</span>
+                <span id="l2d-perf-res-val" class="l2d-perf-val">1.00×</span>
+              </div>
+              <input
+                type="range"
+                id="l2d-perf-res"
+                min="0.5"
+                max="1.5"
+                step="0.05"
+                value="1"
+              />
+            </label>
+
+            <label class="l2d-perf-row">
+              <div class="l2d-perf-label-line">
+                <span>Clipping Mask Size</span>
+                <span id="l2d-perf-mask-val" class="l2d-perf-val">256 px</span>
+              </div>
+              <input
+                type="range"
+                id="l2d-perf-mask"
+                min="0"
+                max="3"
+                step="1"
+                value="1"
+              />
+            </label>
+
+            <div class="l2d-perf-checks">
+              <label class="l2d-perf-check">
+                <input type="checkbox" id="l2d-perf-antialias" />
+                <span>Antialias (MSAA)</span>
+              </label>
+              <label class="l2d-perf-check">
+                <input type="checkbox" id="l2d-perf-no-mipmaps" checked />
+                <span>Disable Mipmaps</span>
+              </label>
+              <label class="l2d-perf-check">
+                <input type="checkbox" id="l2d-perf-hp-mask" />
+                <span>High-Precision Mask</span>
+              </label>
+              <label class="l2d-perf-check">
+                <input type="checkbox" id="l2d-perf-low-power" checked />
+                <span>Low-Power GPU</span>
+              </label>
+            </div>
+
+            <div
+              id="l2d-perf-status"
+              class="l2d-perf-status"
+              role="status"
+              aria-live="polite"
+            >
+              Saved locally · Apply reloads model
+            </div>
+
+            <div class="l2d-perf-actions">
+              <button
+                type="button"
+                id="l2d-perf-cancel-btn"
+                class="l2d-perf-btn"
+                disabled
+              >
+                Cancel
+              </button>
+              <button
+                type="button"
+                id="l2d-perf-apply-btn"
+                class="l2d-perf-btn primary"
+              >
+                Apply
+              </button>
+            </div>
+          </div>
         </div>
 
         <!-- Compact Collapsible Expressions Popover -->
@@ -935,8 +1077,8 @@
     <script src="https://cdn.jsdelivr.net/npm/pixi-live2d-display@0.4.0/dist/cubism4.min.js"></script>
 
     <!-- Modular Live2D Controller + Main App Logic -->
-    <script src="/static/live2d-controller.js?v=5"></script>
-    <script src="/static/app.js?v=12"></script>
+    <script src="/static/live2d-controller.js?v=8"></script>
+    <script src="/static/app.js?v=13"></script>
     <script src="/static/features.js?v=5"></script>
   </body>
 </html>

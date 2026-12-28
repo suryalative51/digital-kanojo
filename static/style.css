@@ -1879,3 +1879,195 @@ body.call-mode .call-mode-overlay {
   opacity: 0.55;
   filter: grayscale(0.5);
 }
+
+/* ==========================================================================
+   LIVE2D PERFORMANCE TUNING (STAGE SETTINGS POPOVER)
+   ========================================================================== */
+#stage-settings-popover {
+  max-height: calc(100vh - 96px);
+  max-height: calc(100dvh - 96px);
+  overflow-y: auto;
+  overscroll-behavior: contain;
+}
+
+.l2d-perf-panel {
+  margin-top: 12px;
+  padding-top: 10px;
+  border-top: 1px solid rgba(255, 255, 255, 0.28);
+  display: flex;
+  flex-direction: column;
+  gap: 8px;
+}
+
+.l2d-perf-header {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+}
+
+.l2d-perf-title {
+  font-size: 0.72rem;
+  font-weight: 800;
+  letter-spacing: 0.08em;
+  text-transform: uppercase;
+  opacity: 0.88;
+}
+
+.l2d-perf-link-btn {
+  border: none;
+  background: transparent;
+  color: inherit;
+  font-size: 0.72rem;
+  font-weight: 700;
+  opacity: 0.8;
+  cursor: pointer;
+  padding: 2px 4px;
+  text-decoration: underline;
+}
+
+.l2d-perf-link-btn:hover {
+  opacity: 1;
+}
+
+.l2d-perf-link-btn:disabled {
+  opacity: 0.45;
+  cursor: not-allowed;
+}
+
+.l2d-perf-row {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+}
+
+.l2d-perf-label-line {
+  display: flex;
+  justify-content: space-between;
+  font-size: 0.74rem;
+  font-weight: 600;
+}
+
+.l2d-perf-val {
+  font-variant-numeric: tabular-nums;
+  opacity: 0.92;
+}
+
+.l2d-perf-row input[type="range"] {
+  width: 100%;
+  accent-color: #24b6ff;
+  cursor: pointer;
+}
+
+.l2d-perf-checks {
+  display: grid;
+  grid-template-columns: 1fr 1fr;
+  gap: 6px 8px;
+  margin-top: 2px;
+}
+
+.l2d-perf-check {
+  display: flex;
+  align-items: center;
+  gap: 5px;
+  font-size: 0.71rem;
+  font-weight: 600;
+  cursor: pointer;
+}
+
+.l2d-perf-status {
+  font-size: 0.69rem;
+  opacity: 0.8;
+  min-height: 1em;
+}
+
+.l2d-perf-actions {
+  display: flex;
+  gap: 6px;
+  margin-top: 2px;
+}
+
+.l2d-perf-btn {
+  flex: 1;
+  padding: 7px 10px;
+  border-radius: 10px;
+  border: 1px solid rgba(255, 255, 255, 0.42);
+  background: rgba(255, 255, 255, 0.2);
+  color: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  cursor: pointer;
+}
+
+.l2d-perf-btn.primary {
+  background: linear-gradient(
+    180deg,
+    rgba(84, 215, 255, 0.92),
+    rgba(18, 134, 232, 0.92)
+  );
+  color: #fff;
+  border-color: rgba(255, 255, 255, 0.55);
+  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.65);
+}
+
+.l2d-perf-btn:disabled {
+  opacity: 0.5;
+  cursor: not-allowed;
+}
+
+/* ==========================================================================
+   LIGHTWEIGHT GLASS & SIDEBAR GPU OPTIMIZATION
+   Change any value below to "none" to disable that blur permanently.
+   ========================================================================== */
+:root {
+  --aero-sidebar-blur: blur(5px); /* Cuts heavy blur(22px) saturate(140%) */
+  --aero-chat-blur: blur(8px); /* Cuts heavy blur(18px) saturate(140%) */
+  --aero-popover-blur: blur(6px);
+}
+
+/* Stops full-screen double-blur on the dimmed overlay behind the sidebar */
+#sidebar-backdrop {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Lighter blur + isolates layout/style work while opening or scrolling */
+#left-sidebar {
+  backdrop-filter: var(--aero-sidebar-blur) !important;
+  -webkit-backdrop-filter: var(--aero-sidebar-blur) !important;
+  contain: layout style;
+  transition: transform 0.2s cubic-bezier(0.22, 1, 0.36, 1), opacity 0.2s ease !important;
+}
+
+#chat-pane,
+.chat-pane {
+  backdrop-filter: var(--aero-chat-blur) !important;
+  -webkit-backdrop-filter: var(--aero-chat-blur) !important;
+}
+
+.stage-popover {
+  backdrop-filter: var(--aero-popover-blur) !important;
+  -webkit-backdrop-filter: var(--aero-popover-blur) !important;
+  contain: layout style;
+}
+
+/* Prevents scroll chaining from triggering extra repaints on the page behind */
+#left-sidebar .memory-list,
+#left-sidebar .journal-list {
+  overscroll-behavior: contain;
+}
+
+/* Zero-blur "Lite Glass" mode (toggled by the sidebar button) */
+body.lite-glass #left-sidebar,
+body.lite-glass #chat-pane,
+body.lite-glass .chat-pane,
+body.lite-glass .stage-popover,
+body.lite-glass #sidebar-backdrop {
+  backdrop-filter: none !important;
+  -webkit-backdrop-filter: none !important;
+}
+
+/* Optional: if Lite Glass looks too see-through on your theme, uncomment one line:
+body.lite-glass #left-sidebar, body.lite-glass .stage-popover { background: rgba(12, 34, 56, 0.88) !important; }  (dark theme)
+body.lite-glass #left-sidebar, body.lite-glass .stage-popover { background: rgba(235, 247, 255, 0.90) !important; } (light theme)
+*/

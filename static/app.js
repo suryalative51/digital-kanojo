@@ -1331,3 +1331,45 @@ if (sttToggleBtn) {
 }
 
 loadSttStatus();
+
+// ======================================================================
+// 11. LITE GLASS / ZERO-BLUR MODE (Cuts GPU spikes on Intel UHD & phones)
+// ======================================================================
+const LITE_GLASS_STORAGE_KEY = "digital_kanojo_lite_glass_v1";
+const liteGlassBtn = document.getElementById("lite-glass-btn");
+const liteGlassHint = document.getElementById("lite-glass-hint");
+
+function applyLiteGlass(enabled) {
+  const isLite = Boolean(enabled);
+  document.body.classList.toggle("lite-glass", isLite);
+
+  if (liteGlassBtn) {
+    liteGlassBtn.classList.toggle("primary", isLite);
+    liteGlassBtn.setAttribute("aria-pressed", String(isLite));
+    liteGlassBtn.textContent = isLite ? "ON" : "OFF";
+  }
+  if (liteGlassHint) {
+    liteGlassHint.textContent = isLite
+      ? "Blur disabled (lowest GPU)"
+      : "Light blur active";
+  }
+}
+
+let liteGlassEnabled = false;
+try {
+  liteGlassEnabled = localStorage.getItem(LITE_GLASS_STORAGE_KEY) === "1";
+} catch (_) {}
+applyLiteGlass(liteGlassEnabled);
+
+if (liteGlassBtn) {
+  liteGlassBtn.addEventListener("click", () => {
+    liteGlassEnabled = !liteGlassEnabled;
+    applyLiteGlass(liteGlassEnabled);
+    try {
+      localStorage.setItem(
+        LITE_GLASS_STORAGE_KEY,
+        liteGlassEnabled ? "1" : "0"
+      );
+    } catch (_) {}
+  });
+}
