@@ -877,13 +877,13 @@ async def unload_stt_engine() -> None:
             stt_is_switching = False
 
 
-async def transcribe_with_lock(samples) -> str:
-    """Runs STT safely so unloading cannot free the model mid-transcription."""
+async def transcribe_with_lock(*args, **kwargs) -> str:
+    """Runs STT safely and forwards all arguments to engine.transcribe_samples()."""
     async with stt_lock:
         engine = stt_engine
         if engine is None or not settings_store.get("stt_enabled"):
             return ""
-        return await asyncio.to_thread(engine.transcribe_samples, samples)
+        return await asyncio.to_thread(engine.transcribe_samples, *args, **kwargs)
 
 _init_char_prompt, _ = build_system_prompts(
     active_tts_lang,
@@ -1731,7 +1731,7 @@ async def websocket_stt(websocket: WebSocket):
             segment = vad.front
             samples = list(segment.samples)
             vad.pop()
-            transcript = await transcribe_with_lock(stt_engine.transcribe_samples, samples)
+            transcript = await transcribe_with_lock(samples)
             if transcript:
                 await websocket.send_json({"type": "final", "text": transcript})
 

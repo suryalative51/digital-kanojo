@@ -5,6 +5,20 @@
  */
 
 // =========================================================================
+// GAZE TRACKING & TOUCH HOLD-TO-DRAG TUNING
+// =========================================================================
+const LIVE2D_GAZE = {
+  MOUSE_RESET_MS: 500, // Look back forward 0.5s after mouse stops moving
+  TOUCH_RESET_MS: 800, // Look back forward 0.8s after finger lifts
+  TOUCH_HOLD_TO_DRAG_MS: 600, // Hold 0.6s on Android before sliding moves the model
+  DESKTOP_HOLD_TO_DRAG_MS: 0, // 0 = normal instant click-drag (set 600 to match Android)
+  TOUCH_MOVE_THRESHOLD: 10, // px before a touch counts as sliding/headpatting
+  DESKTOP_MOVE_THRESHOLD: 6, // px before a mouse click counts as dragging
+  FACE_Y_RATIO: 0.25, // Approx eye height inside model bounds (0=top, 1=bottom)
+  BOOST_FPS_ON_GAZE: true, // Smooth ACTIVE_FPS while turning (set false for lowest GPU)
+};
+
+// =========================================================================
 // QUICK PERFORMANCE TUNING (Edit anytime & refresh the browser)
 // On a 60 Hz laptop screen, 12 / 15 / 20 / 30 divide evenly into vsync.
 // =========================================================================
@@ -172,6 +186,8 @@ class Live2DController {
     this._isReloading = false;
     this._perfEls = null;
     this._perfStatusTimer = null;
+    this._gazeResetTimer = null;
+    this._dragHoldTimer = null;
   }
 
   async init() {
@@ -250,6 +266,7 @@ class Live2DController {
 
   destroyPixiApp() {
     this.stopRenderLoop();
+    this.clearTimers();
 
     if (this._resizeTimer) {
       clearTimeout(this._resizeTimer);
@@ -502,7 +519,7 @@ class Live2DController {
 
     try {
       const loadedModel = await PIXI.live2d.Live2DModel.from(modelUrl, {
-        autoInteract: true,
+        autoInteract: false,
         autoUpdate: false, // Single-owner loop only (stops PIXI.Ticker.shared duplicate ticks)
       });
       if ("autoUpdate" in loadedModel) loadedModel.autoUpdate = false;
@@ -515,6 +532,7 @@ class Live2DController {
 
       this.updateTransform();
       this.snapshotBasePose(); // Capture neutral defaults before any tap or expression runs
+      this.resetGaze(true); // Always face forward on initial load / reload
 
       const rawExpressions =
         loadedModel.internalModel?.settings?.expressions || [];
@@ -706,15 +724,15 @@ class Live2DController {
     if (typeof coreModel.addParameterValueById === "function") {
       coreModel.addParameterValueById(
         "ParamAngleX",
-        Math.sin(this.idleTime * 0.7) * 2.2
+        Math.sin(this.idleTime * 0.7) * 0.3 // default 2.2, set 0 to remove left-right sway
       );
       coreModel.addParameterValueById(
         "ParamAngleZ",
-        Math.cos(this.idleTime * 0.55) * 1.8
+        Math.cos(this.idleTime * 0.55) * 0.8 // default 1.8, set 0 to remove tilt sway
       );
       coreModel.addParameterValueById(
         "ParamBodyAngleX",
-        Math.sin(this.idleTime * 0.45) * 1.2
+        Math.sin(this.idleTime * 0.45) * 0.8 // default 1.2, set 0 to remove body sway
       );
     }
   }
@@ -765,37 +783,126 @@ class Live2DController {
     if (pick.label) this.showReactionBadge(pick.label);
   }
 
+  // (Optional tweak if you want zero idle left-to-right head sway too: inside updateIdleAnimation(delta), set 2.2, 1.8, and 1.2 to 0 while keeping ParamBreath untouched.)
   bindStageControls() {
     let isPointerDown = false;
+    let activePointerId = null;
+    let isTouchGesture = false;
+    let dragUnlocked = false;
+    let headpatMode = false;
     let hasDragged = false;
-    this.boostActivity(1000);
     let downX = 0;
     let downY = 0;
+    let lastX = 0;
+    let lastY = 0;
     let startOffsetX = 0;
     let startOffsetY = 0;
 
+    const clearHoldTimer = () => {
+      if (this._dragHoldTimer) {
+        clearTimeout(this._dragHoldTimer);
+        this._dragHoldTimer = null;
+      }
+    };
+
+    // Prevents Android Firefox long-press context menu from interrupting 0.6s hold-to-drag
+    this.stageEl.addEventListener("contextmenu", (e) => {
+      if (e.target === this.canvasEl) e.preventDefault();
+    });
+
     this._onCanvasPointerDown = (e) => {
       if (!this.model) return;
+      // Ignore extra fingers while one touch gesture is already active
+      if (isPointerDown && e.pointerId !== activePointerId) return;
+
       isPointerDown = true;
+      activePointerId = e.pointerId;
+      isTouchGesture = e.pointerType === "touch";
       hasDragged = false;
-      downX = e.clientX;
-      downY = e.clientY;
+      headpatMode = false;
+      downX = lastX = e.clientX;
+      downY = lastY = e.clientY;
       startOffsetX = this.offsetX;
       startOffsetY = this.offsetY;
+
+      this.lookAtClientPoint(e.clientX, e.clientY);
+
+      clearHoldTimer();
+      const holdMs = isTouchGesture
+        ? LIVE2D_GAZE.TOUCH_HOLD_TO_DRAG_MS
+        : LIVE2D_GAZE.DESKTOP_HOLD_TO_DRAG_MS;
+
+      if (holdMs > 0) {
+        dragUnlocked = false;
+        this._dragHoldTimer = setTimeout(() => {
+          this._dragHoldTimer = null;
+          if (!isPointerDown || headpatMode || dragUnlocked) return;
+          dragUnlocked = true;
+          // Anchor drag origin to current finger pos so unlocking never jumps
+          downX = lastX;
+          downY = lastY;
+          startOffsetX = this.offsetX;
+          startOffsetY = this.offsetY;
+          this.boostActivity(1200);
+          this.showReactionBadge("Hold active — drag to move");
+        }, holdMs);
+      } else {
+        dragUnlocked = true;
+      }
     };
     this.canvasEl.addEventListener("pointerdown", this._onCanvasPointerDown);
 
+    // Desktop clicks anywhere in the window also turn her gaze toward the click
+    window.addEventListener("pointerdown", (e) => {
+      if (!this.model || e.pointerType === "touch") return;
+      if (e.target === this.canvasEl) return; // Already handled above
+      this.lookAtClientPoint(e.clientX, e.clientY);
+      this.scheduleGazeReset(LIVE2D_GAZE.MOUSE_RESET_MS);
+    });
+
     window.addEventListener("pointermove", (e) => {
-      if (!isPointerDown) return;
+      if (!this.model) return;
+      const isMouseOrPen = e.pointerType !== "touch";
+
+      // Desktop: track cursor across the entire browser window; reset 0.5s after stopping
+      if (isMouseOrPen) {
+        this.lookAtClientPoint(e.clientX, e.clientY);
+        this.scheduleGazeReset(LIVE2D_GAZE.MOUSE_RESET_MS);
+      }
+
+      if (!isPointerDown || e.pointerId !== activePointerId) return;
+
+      lastX = e.clientX;
+      lastY = e.clientY;
       const dx = e.clientX - downX;
       const dy = e.clientY - downY;
-      const threshold = e.pointerType === "touch" ? 10 : 6;
+      const moveThreshold = isTouchGesture
+        ? LIVE2D_GAZE.TOUCH_MOVE_THRESHOLD
+        : LIVE2D_GAZE.DESKTOP_MOVE_THRESHOLD;
 
-      if (!hasDragged && Math.hypot(dx, dy) > threshold) {
+      // Touch: follow finger for both headpat slides and dragging
+      if (!isMouseOrPen) {
+        this.lookAtClientPoint(e.clientX, e.clientY);
+      }
+
+      if (!dragUnlocked) {
+        // Moving before the 0.6s hold completes locks this gesture into headpat/gaze mode
+        if (Math.hypot(dx, dy) > moveThreshold) {
+          clearHoldTimer();
+          headpatMode = true;
+        }
+        return;
+      }
+
+      if (
+        !hasDragged &&
+        Math.hypot(dx, dy) > (isTouchGesture ? 4 : moveThreshold)
+      ) {
         hasDragged = true;
       }
 
       if (hasDragged) {
+        this.boostActivity(1000);
         this.offsetX = startOffsetX + dx;
         this.offsetY = startOffsetY + dy;
         if (this.ySliderEl) {
@@ -808,9 +915,30 @@ class Live2DController {
     });
 
     const endPointer = (e) => {
-      if (!isPointerDown) return;
+      if (!isPointerDown || e.pointerId !== activePointerId) return;
+      clearHoldTimer();
+
+      const wasTap =
+        !hasDragged && !dragUnlocked && !headpatMode && e.type === "pointerup";
+      // Desktop instant-drag starts with dragUnlocked=true, so check !hasDragged directly
+      const wasDesktopClick =
+        !isTouchGesture &&
+        LIVE2D_GAZE.DESKTOP_HOLD_TO_DRAG_MS <= 0 &&
+        !hasDragged &&
+        e.type === "pointerup";
+      const resetDelay = isTouchGesture
+        ? LIVE2D_GAZE.TOUCH_RESET_MS
+        : LIVE2D_GAZE.MOUSE_RESET_MS;
+
       isPointerDown = false;
-      if (!hasDragged && e.type === "pointerup") {
+      activePointerId = null;
+      isTouchGesture = false;
+      dragUnlocked = false;
+      headpatMode = false;
+      hasDragged = false;
+
+      this.scheduleGazeReset(resetDelay);
+      if (wasTap || wasDesktopClick) {
         this.handleModelTap(e.clientX, e.clientY);
       }
     };
@@ -1078,8 +1206,68 @@ class Live2DController {
     }
   }
 
+  lookAtClientPoint(clientX, clientY) {
+    const fc = this.model?.internalModel?.focusController;
+    if (!fc || typeof fc.focus !== "function" || !this.canvasEl) return;
+
+    const rect = this.canvasEl.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return;
+
+    const bounds = this.model.getBounds();
+    const faceClientX = rect.left + bounds.x + bounds.width * 0.5;
+    const faceClientY =
+      rect.top +
+      bounds.y +
+      Math.max(bounds.height, 1) * LIVE2D_GAZE.FACE_Y_RATIO;
+
+    // Normalize across the window so full default turn feels smooth (no nose-center snap)
+    const radiusX = Math.max(window.innerWidth * 0.45, 220);
+    const radiusY = Math.max(window.innerHeight * 0.45, 220);
+    const tx = Math.max(-1, Math.min(1, (clientX - faceClientX) / radiusX));
+    const ty = Math.max(-1, Math.min(1, -(clientY - faceClientY) / radiusY));
+
+    this.cancelGazeReset();
+    fc.focus(tx, ty, false);
+    if (LIVE2D_GAZE.BOOST_FPS_ON_GAZE) this.boostActivity(900);
+  }
+
+  cancelGazeReset() {
+    if (this._gazeResetTimer) {
+      clearTimeout(this._gazeResetTimer);
+      this._gazeResetTimer = null;
+    }
+  }
+
+  scheduleGazeReset(delayMs) {
+    this.cancelGazeReset();
+    this._gazeResetTimer = setTimeout(() => {
+      this._gazeResetTimer = null;
+      this.resetGaze(false);
+    }, Math.max(0, Number(delayMs) || 0));
+  }
+
+  resetGaze(instant = false) {
+    this.cancelGazeReset();
+    const fc = this.model?.internalModel?.focusController;
+    if (fc && typeof fc.focus === "function") {
+      fc.focus(0, 0, Boolean(instant));
+      if (!instant && LIVE2D_GAZE.BOOST_FPS_ON_GAZE) this.boostActivity(800);
+    }
+  }
+
   clearTimers() {
-    if (this.expressionResetTimer) clearTimeout(this.expressionResetTimer);
-    if (this.badgeTimer) clearTimeout(this.badgeTimer);
+    if (this.expressionResetTimer) {
+      clearTimeout(this.expressionResetTimer);
+      this.expressionResetTimer = null;
+    }
+    if (this.badgeTimer) {
+      clearTimeout(this.badgeTimer);
+      this.badgeTimer = null;
+    }
+    this.cancelGazeReset();
+    if (this._dragHoldTimer) {
+      clearTimeout(this._dragHoldTimer);
+      this._dragHoldTimer = null;
+    }
   }
 }

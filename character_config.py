@@ -4,7 +4,7 @@ Central Character, Live2D Model & LLM Provider Configuration.
 Quick switches:
   - ACTIVE_PROVIDER : "gemini" or "cloudflare"
   - ACTIVE_MODEL    : key inside MODELS ("march7", "hoshino", "ellen")
-Save this file and Uvicorn will reload automatically.
+  
 """
 
 import os
@@ -14,7 +14,7 @@ import os
 # ---------------------------------------------------------------------------
 ACTIVE_PROVIDER = "gemini"   # Options: "gemini", "cloudflare"
 ACTIVE_MODEL = "march7"      # Options: keys inside MODELS below
-ACTIVE_TTS_LANGUAGE = "en"   # Default on startup: "ja" (Japanese) or "en" (English)
+ACTIVE_TTS_LANGUAGE = "ja"   # Default on startup: "ja" (Japanese) or "en" (English)
 DEBUG_LLM_LOGS = False        # True: dump full prompts & raw replies to CLI; False: zero overhead
 
 # ---------------------------------------------------------------------------
@@ -24,11 +24,10 @@ TTS_PRESETS = {
     "ja": {
         "label": "Japanese",
         "tts_voice": "ja-JP-NanamiNeural",
-        "tts_rate": "+8%",
-        "tts_pitch": "+32Hz",
+        "tts_rate": "+6%",
+        "tts_pitch": "+28Hz",
         "language_instruction": (
-            "IMPORTANT: Always write your reply in natural spoken Japanese "
-            "(hiragana, katakana, and kanji only; no romaji or English translations)."
+            "IMPORTANT: Always write your reply in natural spoken Japanese language and letter."
         ),
         "fx": {
             "enabled": True,
